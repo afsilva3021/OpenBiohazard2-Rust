@@ -18,6 +18,9 @@ pub struct TimImage {
     palette_count: usize,
     /// Row-major A1B5G5R5 words after palette lookup.
     pixels: Vec<u16>,
+    /// Bytes the TIM occupies (Go `TIMOutput.NumBytes`): header, palettes,
+    /// image header and pixel data. Used to find TIMs stored back to back.
+    byte_len: usize,
 }
 
 impl TimImage {
@@ -35,6 +38,10 @@ impl TimImage {
 
     pub fn pixels(&self) -> &[u16] {
         &self.pixels
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.byte_len
     }
 
     /// Runtime conversion used by Go `resource.convert16BitColor`: every
@@ -158,6 +165,7 @@ pub fn parse_tim(bytes: &[u8]) -> Result<TimImage, String> {
         height,
         palette_count,
         pixels,
+        byte_len: data_start + data_length,
     })
 }
 

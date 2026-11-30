@@ -394,3 +394,33 @@ Opcodes with an effect: `EVT_END`, `EVT_EXEC`, `IF_START`, `ELSE_START`, `END_IF
 | Pickup (temporary probe, 120 script frames per room) | 75 rooms have an item: 71 are taken, hidden with their model in 60, and absent after reloading the room; the other 4 have a zero-size area (parked at 0,0 or 30000,30000 until an event) |
 | Windows runtime | ROOM1000, 1010, 1020, 1180, 1190, 11A0, 11B0 load without errors; object meshes placed by the room scripts upload (2 in 1010, 2 in 1020, 1 in 11A0) |
 | Pi Zero 2 W | Not run here |
+
+## Etapa 16 — ESP sprites
+
+| Go source | Rust | Behavior |
+| --- | --- | --- |
+| `fileio/esp.go` `LoadESPStream` | `fileio/esp.rs` `parse_esp` | 8 slot ids (0xFF = unused); block offset of slot `i` at `eof − i × 4`; 8-byte block header, 8-byte frames, 4-byte sprite-sheet cells, 8 u16 movement offsets |
+| `fileio/rdt_esp.go` `LoadRDT_ESP` | `esp::parse_room_esp` | Section from RDT offset 18 to offset 19 + 4; one TIM per used slot, back to back from offset 20, advancing by `TIMOutput.NumBytes` (`TimImage::byte_len`) |
+| `render/sprite.go` `BuildSpriteTexture` | `EspAnimation::drawable_frames`, `SpriteRenderer::new` | A frame is drawn when its side is not 0; its cell is `cells[sprite_id]`, a `side × side` square at `(image_x, image_y)`; the all-zero colour is transparent |
+| `render/sprite.go` `AddSprite`, `geometry.NewBillboardSprite` | `SpriteRenderer::set_sprites` | 2048-unit camera-facing billboard at the `SCE_ESPR_ON` position |
+| `render/sprite.go` `advanceSpriteFrame` | `sprite_renderer::advance_frame` | After more than 0.5 s, next frame, wrapping |
+| `shader/openbiohazard2.*` `renderSprite`, `renderBackgroundTransparent` | sprite shader | Binary alpha; a transparent pixel writes no depth (Go: depth 1; Rust: `discard`) |
+
+### Intentional differences from Go
+
+- **Sprites are drawn.** Go builds the sprite entity but `RenderSprites` is commented out in `render/rendermain.go`, so Go shows no sprites.
+- **Sheet chosen by id.** Go always draws sheet 0 (`// TODO: Calculate index based on id`). Rust draws the sheet whose ESP slot id equals the `SCE_ESPR_ON` id, and each sheet animates on its own.
+- **Billboard centred on the position.** Go's `NewBillboardSprite` puts the sprite position at a corner and reads the camera axes from the first column of the view matrix, which mixes them. Rust centres the quad and uses the view matrix rows (camera right and up).
+- **One texture per sheet.** Go uploads one texture per frame. Rust uploads the TIM sheet once and selects the frame with a UV rectangle; billboards share one static VBO, rebuilt only when the script changes the sprite list.
+- **Frames that would read outside the TIM** are skipped instead of panicking.
+- **Movement records** (8 u16 offsets after the cells) are bounds-checked only; Go reads the first record of each and never uses them.
+- **Common effects are not drawn.** Go reads `Common/Data/CORE00.ESP` at start-up and discards it. Its slots are ids 0–7, which are exactly the ids of the 9 script sprites that do not resolve in their room's ESP; the TIM sheet for those common effects is not identified in Go, so they are logged and skipped.
+
+### Validation
+
+| Check | Result |
+| --- | --- |
+| `cargo test` | Passed: 84 tests, including a synthetic ESP section (used/unused slots, offsets counted from the end, frames, cells, truncation), drawable-frame filtering, `TimImage::byte_len`, frame UVs, Go's 0.5 s frame timing and the billboard axes |
+| Real data scan (local `data/Pl0/Rdt`, 125 rooms) | 103 rooms have an ESP section, all parse with their TIMs (no errors). After the init script and 120 room-script frames, 28 `SCE_ESPR_ON` sprites: 19 resolve to a room sheet with drawable frames; the other 9 use ids 0, 3, 4 and 5, the `CORE00.ESP` slots |
+| `CORE00.ESP` | Parses with Go's layout: 8 slots, ids 3, 5, 0, 1, 2, 6, 7, 4 |
+| Windows runtime | ROOM1000 uploads 5 ESP sheets without shader errors; the room script places sprites 13 and 14 near (19005, 0, 1700) and (23473, 0, 2857) and core sprite 4, which is logged as not drawn |

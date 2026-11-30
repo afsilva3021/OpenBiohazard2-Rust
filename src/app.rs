@@ -8,13 +8,15 @@ use sdl2::{
 };
 
 use crate::animation::{bone_transforms, Animation};
-use crate::fileio::rdt::{RdtCameraImage, RdtCameraSession, RdtFile};
+use crate::fileio::esp::{parse_room_esp, EspAnimation};
+use crate::fileio::rdt::{RdtCamera, RdtCameraImage, RdtCameraSession, RdtFile};
 use crate::fileio::room_items::{parse_room_object_models, RoomObjectModel};
 use crate::fileio::scd::{load_scripts, Door, ItemAot, Script, AOT_EVENT};
 use crate::fileio::{adt::AdtImage, pld::PldModel};
 use crate::graphics::mask_renderer::MaskRenderer;
 use crate::graphics::model_renderer::{ModelLight, ModelRenderer, Placement};
 use crate::graphics::renderer::Renderer;
+use crate::graphics::sprite_renderer::SpriteRenderer;
 use crate::inventory::Inventory;
 use crate::math::Mat4;
 use crate::script::{
@@ -69,6 +71,8 @@ pub struct Gameplay {
     /// Room object models (RDT offset 10), indexed by `OBJ_MODEL_SET`'s
     /// object index as in Go's `ItemModelData`.
     object_models: Vec<Option<RoomObjectModel>>,
+    /// ESP sprite sheets (RDT offsets 18–20) for `SCE_ESPR_ON` sprites.
+    sprite_sheets: Vec<EspAnimation>,
 }
 
 impl ScriptHost for Gameplay {
@@ -125,6 +129,10 @@ impl Gameplay {
             last_event: None,
             player_number: rdt.identity.map_or(0, |identity| identity.player),
             object_models: parse_room_object_models(rdt),
+            sprite_sheets: parse_room_esp(rdt).unwrap_or_else(|error| {
+                eprintln!("Room sprites disabled: {error}");
+                Vec::new()
+            }),
         }
     }
 
@@ -248,6 +256,11 @@ struct ModelScene {
     /// Active camera matrix and light, applied to the object meshes.
     view_projection: Mat4,
     light: ModelLight,
+    /// Active camera, kept to orient sprites created after a camera change.
+    camera: Option<RdtCamera>,
+    /// Room sprite renderer, created on first use and dropped on a room
+    /// change; `Some(None)` marks a room whose sprites could not be set up.
+    sprites: Option<Option<SpriteRenderer>>,
 }
 
 impl ModelScene {
@@ -272,6 +285,38 @@ impl ModelScene {
             .and_then(|index| model.frames.get(index));
         bone_transforms(&model.skeleton, frame, &mut self.bones);
         self.upload_objects();
+        self.update_sprites(elapsed_seconds);
+    }
+
+    /// Builds the room's sprite sheets once, then follows the script's sprite
+    /// list and advances the animations (Go `advanceSpriteFrame`).
+    fn update_sprites(&mut self, elapsed_seconds: f64) {
+        let Some(gameplay) = self.gameplay.as_ref() else {
+            return;
+        };
+        if self.sprites.is_none() {
+            let renderer = match SpriteRenderer::new(&gameplay.sprite_sheets) {
+                Ok(mut renderer) => {
+                    if let Some(camera) = self.camera.as_ref() {
+                        renderer.set_camera(camera, self.view_projection);
+                    }
+                    println!(
+                        "Room sprites: {} ESP sheets uploaded",
+                        renderer.sheet_count()
+                    );
+                    Some(renderer)
+                }
+                Err(error) => {
+                    eprintln!("Room sprites disabled: {error}");
+                    None
+                }
+            };
+            self.sprites = Some(renderer);
+        }
+        if let Some(Some(sprites)) = self.sprites.as_mut() {
+            sprites.set_sprites(&gameplay.aot.sprites);
+            sprites.update(elapsed_seconds);
+        }
     }
 
     /// Go `SetItemEntity`: builds the mesh of every placed object once.
@@ -359,6 +404,10 @@ impl ModelScene {
             object.set_view_projection(view_projection);
             object.set_light(light);
         }
+        if let Some(Some(sprites)) = self.sprites.as_mut() {
+            sprites.set_camera(camera, view_projection);
+        }
+        self.camera = Some(*camera);
         self.background = background;
         Ok(())
     }
@@ -387,6 +436,9 @@ impl ModelScene {
             }
         }
         self.renderer.render(&self.overlay.placement, &self.bones);
+        if let Some(Some(sprites)) = self.sprites.as_ref() {
+            sprites.render();
+        }
     }
 }
 
@@ -503,6 +555,8 @@ pub fn run(source: TextureSource) -> AppResult<()> {
             object_renderers: HashMap::new(),
             view_projection: crate::math::identity(),
             light: ModelLight::FULL,
+            camera: None,
+            sprites: None,
         };
         if let Some(gameplay) = scene.gameplay.as_mut() {
             gameplay.start_scripts(&mut scene.vm);
@@ -999,6 +1053,7 @@ fn change_room(
             report_camera(&session, &selection).ok();
             gameplay.start_scripts(&mut scene.vm);
             scene.object_renderers.clear();
+            scene.sprites = None;
             println!(
                 "Entered {} through door AOT {}: position {:?}, yaw {:.1}°",
                 path.display(),
