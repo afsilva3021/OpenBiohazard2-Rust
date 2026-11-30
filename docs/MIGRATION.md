@@ -267,7 +267,7 @@ These stages turn the static overlay into a playable room. The Go tree was again
 - **Bad PRI data drops only that camera's masks** (with a warning) instead of failing the whole room.
 - **Unknown or empty animation tables fall back to the neutral pose** instead of indexing out of range; floor numbers outside 0–31 never match a collision shape instead of panicking.
 - **EMR frames past the bone count are not decoded.** Go reads `floor(remain × 8 / 12)` angle triples, more than the element holds, and never uses the extra ones.
-- **Lighting is not applied.** Go multiplies the texture by the RDT LIT environment light; the model is shown at full texture brightness until LIT is migrated.
+- **Lighting is not applied.** Go multiplies the texture by the RDT LIT environment light; the model is shown at full texture brightness until LIT is migrated (done in Etapa 14).
 
 ### Validation
 
@@ -339,3 +339,28 @@ Opcodes with an effect: `EVT_END`, `EVT_EXEC`, `IF_START`, `ELSE_START`, `END_IF
 | `cargo test` | Passed: 70 tests, including synthetic scripts for each opcode group (if/else, failed conditions, switch, for, gosub inside if/else, sleep timing, event threads, variables and calculator, player and collision effects, runaway and broken scripts, persistent flags) and the AOT slot rules |
 | Real data, local `data/Pl0/Rdt` (125 rooms; init script, then 600 room-script frames at 60 fps) | No panic and no stopped thread. Doors: 273 (the Etapa 12 init-script scan found 245); 13 rooms gain doors set by the room script and 4 rooms lose doors placed inside conditions that are false with fresh flags. Also 174 items, 559 triggers, 28 sprites, 232 enemies, 397 objects; 26 collision shapes removed by scripts |
 | Windows runtime | ROOM1000 loads with 1 door, 13 triggers and 6 enemies recorded |
+
+## Etapa 14 — lighting
+
+| Go source | Rust | Behavior |
+| --- | --- | --- |
+| `fileio/rdt_lit.go` (`LITCameraLight`, `LoadRDT_LIT`) | `fileio/lit.rs` (`CameraLight`, `camera_light`) | RDT offset index 9; one 40-byte record per camera: 2×u16 type, 3 RGB light colours, ambient RGB, 3 positions (3×i16), 3 brightness u16 |
+| `render/room.go` `BuildEnvironmentLight`, `state/gamestate.go` (light per camera) | `graphics::model_renderer::ModelLight`, `ModelScene::set_camera` | Light chosen from the active camera; every camera change (initial, RVD, script `CUT_CHG`, resize, room change) goes through `set_camera` |
+| `shader/openbiohazard2.frag` `renderEntity` (`texture.rgb × envLight`) | model fragment shader (`texture.rgb × v_light`) | Texture modulated by the light; computed per vertex in the vertex shader |
+| `fileio/md1.go` normal records | `pld::read_normals`, `ModelVertex::normal` | MD1 normals (same 8-byte layout as vertices) expanded per corner, normalised; 2106 of 2163 PL00 corners point away from their component centre |
+
+### Intentional differences from Go
+
+- **PlayStation colour scale.** Go divides LIT colours by 255. LIT values are PlayStation texture-modulation colours, where 128 leaves the texel unchanged: 79 % of the 1253 cameras have an ambient of 64–95. Rust divides by 128 and lets the light reach 2× (PlayStation saturation). With Go's scale the player is drawn at 28 % brightness on average.
+- **Point lights.** Go reads the three LIT point lights and does not use them. Rust adds them per vertex: colour / 128 × Lambert term (MD1 normal) × linear falloff that reaches zero at `brightness` world units. Positions are world coordinates (e.g. ROOM1000 camera 0: (23800, −2000, −420)); brightness values of 100–24000 match room distances. The exact PlayStation falloff is not documented; this is an approximation. The two light-type words are read but not interpreted.
+- **Per-vertex lighting.** Chosen for the Pi Zero 2 W: the fragment shader stays one texture fetch and one multiply.
+- **Missing LIT record.** The camera falls back to full brightness with a warning instead of failing.
+
+### Validation
+
+| Check | Result |
+| --- | --- |
+| `cargo test` | Passed: 74 tests, including the 40-byte LIT layout, PlayStation-scale ambient, Lambert/falloff, saturation at 2× |
+| Real data (local `data/Pl0/Rdt`, temporary probe) | 125 rooms, 1253 cameras: every camera has a readable LIT record. PL00 placed at each camera target: average light 0.634 (Go: 0.279); 7 cameras stay below 0.15 because their ambient is near 0 and no point light reaches the target |
+| Windows runtime (GTX 1660 SUPER, OpenGL 4.6) | ROOM1000 loads, model shader compiles and links with the new attributes and uniforms |
+| Pi Zero 2 W | Not run here |

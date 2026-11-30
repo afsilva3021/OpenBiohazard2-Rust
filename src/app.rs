@@ -12,7 +12,7 @@ use crate::fileio::rdt::{RdtCameraImage, RdtCameraSession, RdtFile};
 use crate::fileio::scd::{load_scripts, Door, Script, AOT_EVENT};
 use crate::fileio::{adt::AdtImage, pld::PldModel};
 use crate::graphics::mask_renderer::MaskRenderer;
-use crate::graphics::model_renderer::{ModelRenderer, Placement};
+use crate::graphics::model_renderer::{ModelLight, ModelRenderer, Placement};
 use crate::graphics::renderer::Renderer;
 use crate::math::Mat4;
 use crate::script::{aot::AotManager, ScriptHost, ScriptVm};
@@ -252,6 +252,14 @@ impl ModelScene {
             eprintln!("Camera {camera_index}: masks disabled: {error}");
         }
         self.renderer.set_view_projection(view_projection);
+        let light = match crate::fileio::lit::camera_light(rdt, camera_index) {
+            Ok(light) => ModelLight::from_camera(&light),
+            Err(error) => {
+                eprintln!("Camera {camera_index}: lighting disabled: {error}");
+                ModelLight::FULL
+            }
+        };
+        self.renderer.set_light(light);
         self.background = background;
         Ok(())
     }

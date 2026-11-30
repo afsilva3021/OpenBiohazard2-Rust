@@ -340,6 +340,8 @@ struct PrimitiveHeader {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MeshCorner {
     pub(crate) position: [i16; 3],
+    /// Raw MD1 normal of this corner (same 8-byte record layout as vertices).
+    pub(crate) normal: [i16; 3],
     pub(crate) uv: [u8; 2],
     pub(crate) page: u16,
 }
@@ -446,6 +448,8 @@ pub(crate) fn parse_md1_geometry(section: &[u8], bone_count: usize) -> Result<Md
         }
         let triangle_vertices = read_vertices(section, header.triangles, "triangle", component)?;
         let quad_vertices = read_vertices(section, header.quads, "quad", component)?;
+        let triangle_normals = read_normals(section, header.triangles, "triangle", component)?;
+        let quad_normals = read_normals(section, header.quads, "quad", component)?;
 
         validate_region(
             section,
@@ -527,6 +531,7 @@ pub(crate) fn parse_md1_geometry(section: &[u8], bone_count: usize) -> Result<Md
             header.triangles,
             component,
             &triangle_vertices,
+            &triangle_normals,
             &mut corners,
         )?;
         append_quads(
@@ -534,6 +539,7 @@ pub(crate) fn parse_md1_geometry(section: &[u8], bone_count: usize) -> Result<Md
             header.quads,
             component,
             &quad_vertices,
+            &quad_normals,
             &mut corners,
         )?;
         components.push(corners);
@@ -569,14 +575,37 @@ fn read_vertices(
     label: &str,
     component: usize,
 ) -> Result<Vec<[i16; 3]>, String> {
-    let range = relative_region(
+    read_vectors(
         section,
         header.vertex_offset,
         header.vertex_count,
-        8,
         &format!("{label} vertices for MD1 component {component}"),
-    )?;
-    let mut vertices = Vec::with_capacity(checked_count(header.vertex_count, "MD1 vertex count")?);
+    )
+}
+
+/// MD1 normals use the vertex record layout: X, Y, Z as i16 plus padding.
+fn read_normals(
+    section: &[u8],
+    header: PrimitiveHeader,
+    label: &str,
+    component: usize,
+) -> Result<Vec<[i16; 3]>, String> {
+    read_vectors(
+        section,
+        header.normal_offset,
+        header.normal_count,
+        &format!("{label} normals for MD1 component {component}"),
+    )
+}
+
+fn read_vectors(
+    section: &[u8],
+    offset: u32,
+    count: u32,
+    label: &str,
+) -> Result<Vec<[i16; 3]>, String> {
+    let range = relative_region(section, offset, count, 8, label)?;
+    let mut vertices = Vec::with_capacity(checked_count(count, label)?);
     for record in range.as_chunks::<8>().0 {
         vertices.push([
             i16::from_le_bytes([record[0], record[1]]),
@@ -615,6 +644,7 @@ fn append_triangles(
     header: PrimitiveHeader,
     component: usize,
     vertices: &[[i16; 3]],
+    normals: &[[i16; 3]],
     output: &mut Vec<MeshCorner>,
 ) -> Result<(), String> {
     let indices = relative_region(
@@ -649,6 +679,7 @@ fn append_triangles(
             })?;
             output.push(MeshCorner {
                 position: *vertex,
+                normal: normals.get(normal_index).copied().unwrap_or_default(),
                 uv: [texture[corner * 4], texture[corner * 4 + 1]],
                 page,
             });
@@ -662,6 +693,7 @@ fn append_quads(
     header: PrimitiveHeader,
     component: usize,
     vertices: &[[i16; 3]],
+    normals: &[[i16; 3]],
     output: &mut Vec<MeshCorner>,
 ) -> Result<(), String> {
     let indices = relative_region(
@@ -683,6 +715,7 @@ fn append_quads(
     const TRIANGULATED_QUAD_CORNERS: [[usize; 3]; 2] = [[0, 1, 3], [0, 2, 3]];
     for (face, record) in indices.as_chunks::<16>().0.iter().enumerate() {
         let mut vertex_indices = [0_usize; 4];
+        let mut normal_indices = [0_usize; 4];
         for (corner, vertex_index_out) in vertex_indices.iter_mut().enumerate() {
             let at = corner * 4;
             let normal_index = u16::from_le_bytes([record[at], record[at + 1]]) as usize;
@@ -695,6 +728,7 @@ fn append_quads(
                 ));
             }
             *vertex_index_out = vertex_index;
+            normal_indices[corner] = normal_index;
         }
         // U0 V0 CLUT | U1 V1 PAGE | U2 V2 0 | U3 V3 0
         let texture = &texture_records[face];
@@ -703,6 +737,10 @@ fn append_quads(
             for corner in triangle {
                 output.push(MeshCorner {
                     position: vertices[vertex_indices[corner]],
+                    normal: normals
+                        .get(normal_indices[corner])
+                        .copied()
+                        .unwrap_or_default(),
                     uv: [texture[corner * 4], texture[corner * 4 + 1]],
                     page,
                 });
@@ -833,12 +871,24 @@ fn read_u32(bytes: &[u8], at: usize, label: &str) -> Result<u32, String> {
 // Migrated from Go fileio/pld.go, edd.go, emr.go, geometry/md1geometry.go.
 // ---------------------------------------------------------------------------
 
-/// One GPU vertex: component-local position and normalized texture coordinate.
+/// One GPU vertex: component-local position, normalized texture coordinate
+/// and unit normal (zero when the MD1 normal is degenerate).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct ModelVertex {
     pub position: [f32; 3],
     pub uv: [f32; 2],
+    pub normal: [f32; 3],
+}
+
+fn unit_normal(normal: [i16; 3]) -> [f32; 3] {
+    let vector = normal.map(f32::from);
+    let length = (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt();
+    if length > f32::EPSILON {
+        vector.map(|value| value / length)
+    } else {
+        [0.0; 3]
+    }
 }
 
 /// Range of `PldModel::vertices` drawn with one bone transform.
@@ -945,6 +995,7 @@ pub(crate) fn parse_pld(bytes: &[u8]) -> Result<PldModel, String> {
                 (f32::from(corner.uv[0]) + page_width * f32::from(corner.page & 3)) / width,
                 f32::from(corner.uv[1]) / height,
             ],
+            normal: unit_normal(corner.normal),
         }));
         components.push(ComponentRange {
             first,

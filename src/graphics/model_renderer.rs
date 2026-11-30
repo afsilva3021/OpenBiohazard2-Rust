@@ -2,23 +2,48 @@ use std::{ffi::CString, mem};
 
 use super::texture::Texture;
 use crate::fileio::{
+    lit::CameraLight,
     pld::{ModelVertex, PldModel},
     rdt::RdtCamera,
 };
 use crate::math::{look_at, multiply, perspective, rotation_y, scale, translation, Mat4};
 
 // GLSL ES 1.00 port of the Go entity shader: model × boneOffset × position,
-// textured with the PLD TIM. Go multiplies by its RDT environment light; that
-// light is not loaded yet, so the texture is shown at full brightness.
+// textured with the PLD TIM and multiplied by the camera light. Go's light is
+// the LIT ambient colour only; Rust adds the LIT point lights per vertex (see
+// `ModelLight`), evaluated per vertex to keep the Pi Zero 2 W fragment cost
+// at one texture fetch and one multiply. `mat3(mat4)` is not available in GLSL ES 1.00, so the normal
+// is transformed as a direction (w = 0); bone and model matrices have no scale.
 const VERTEX_SHADER_SOURCE: &str = r#"
 attribute vec3 a_position;
 attribute vec2 a_uv;
+attribute vec3 a_normal;
 uniform mat4 u_mvp;
+uniform mat4 u_model;
 uniform mat4 u_bone;
+uniform vec3 u_ambient;
+uniform vec3 u_light_position[3];
+uniform vec3 u_light_color[3];
+uniform float u_light_range[3];
 varying vec2 v_uv;
+varying vec3 v_light;
 
 void main() {
     v_uv = a_uv;
+    mat4 world = u_model * u_bone;
+    vec3 position = (world * vec4(a_position, 1.0)).xyz;
+    vec3 normal = (world * vec4(a_normal, 0.0)).xyz;
+    vec3 light = u_ambient;
+    for (int i = 0; i < 3; i++) {
+        vec3 to_light = u_light_position[i] - position;
+        float distance = length(to_light);
+        if (u_light_range[i] > 0.0 && distance > 0.0) {
+            float falloff = clamp(1.0 - distance / u_light_range[i], 0.0, 1.0);
+            float lambert = max(dot(normal, to_light / distance), 0.0);
+            light += u_light_color[i] * (lambert * falloff);
+        }
+    }
+    v_light = min(light, vec3(2.0));
     gl_Position = u_mvp * u_bone * vec4(a_position, 1.0);
 }
 "#;
@@ -29,11 +54,89 @@ precision mediump float;
 #endif
 uniform sampler2D u_texture;
 varying vec2 v_uv;
+varying vec3 v_light;
 
 void main() {
-    gl_FragColor = vec4(texture2D(u_texture, v_uv).rgb, 1.0);
+    gl_FragColor = vec4(texture2D(u_texture, v_uv).rgb * v_light, 1.0);
 }
 "#;
+
+/// Light applied to the model for one camera.
+///
+/// Go's `BuildEnvironmentLight` multiplies the texture by LIT ambient / 255
+/// and ignores the point lights. On the stage data that draws the player at
+/// about 28 % brightness on average. LIT colours are PlayStation texture
+/// modulation values, where 128 leaves the texel unchanged, and 79 % of the
+/// cameras have an ambient of 64–95, i.e. slightly below neutral. Rust
+/// therefore scales colours by 1/128 and adds the three LIT point lights:
+/// Lambert term with the MD1 normal and a linear falloff that reaches zero at
+/// `brightness` world units (LIT positions are world coordinates; brightness
+/// values of 100–24000 match room distances). As on the PlayStation, the sum
+/// may brighten the texel up to 2×.
+/// LIT colour value that leaves the texel unchanged (PlayStation modulation).
+const NEUTRAL_LIGHT: f32 = 128.0;
+/// PlayStation texture modulation saturates at twice the texel (the vertex
+/// shader uses the same `vec3(2.0)` limit).
+#[cfg(test)]
+const MAX_LIGHT: f32 = 2.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelLight {
+    pub ambient: [f32; 3],
+    pub positions: [[f32; 3]; 3],
+    pub colors: [[f32; 3]; 3],
+    pub ranges: [f32; 3],
+}
+
+impl ModelLight {
+    /// Full brightness, used when a room has no readable LIT record.
+    pub const FULL: Self = Self {
+        ambient: [1.0; 3],
+        positions: [[0.0; 3]; 3],
+        colors: [[0.0; 3]; 3],
+        ranges: [0.0; 3],
+    };
+
+    pub fn from_camera(light: &CameraLight) -> Self {
+        Self {
+            ambient: light
+                .ambient
+                .map(|channel| f32::from(channel) / NEUTRAL_LIGHT),
+            positions: light.positions.map(|position| position.map(f32::from)),
+            colors: light
+                .colors
+                .map(|color| color.map(|channel| f32::from(channel) / NEUTRAL_LIGHT)),
+            ranges: light.brightness.map(f32::from),
+        }
+    }
+
+    /// CPU version of the vertex-shader light, used by the tests.
+    #[cfg(test)]
+    pub fn at(&self, position: [f32; 3], normal: [f32; 3]) -> [f32; 3] {
+        let mut light = self.ambient;
+        for index in 0..3 {
+            let to_light = [
+                self.positions[index][0] - position[0],
+                self.positions[index][1] - position[1],
+                self.positions[index][2] - position[2],
+            ];
+            let distance =
+                (to_light[0] * to_light[0] + to_light[1] * to_light[1] + to_light[2] * to_light[2])
+                    .sqrt();
+            if self.ranges[index] > 0.0 && distance > 0.0 {
+                let falloff = (1.0 - distance / self.ranges[index]).clamp(0.0, 1.0);
+                let lambert =
+                    ((normal[0] * to_light[0] + normal[1] * to_light[1] + normal[2] * to_light[2])
+                        / distance)
+                        .max(0.0);
+                for channel in 0..3 {
+                    light[channel] += self.colors[index][channel] * lambert * falloff;
+                }
+            }
+        }
+        light.map(|value| value.min(MAX_LIGHT))
+    }
+}
 
 const CAMERA_NEAR: f32 = 16.0;
 const CAMERA_FAR: f32 = 45_000.0;
@@ -60,12 +163,23 @@ pub struct ModelRenderer {
     texture: Texture,
     position_attribute: gl::types::GLuint,
     uv_attribute: gl::types::GLuint,
+    normal_attribute: gl::types::GLuint,
     mvp_uniform: gl::types::GLint,
+    model_uniform: gl::types::GLint,
     bone_uniform: gl::types::GLint,
     texture_uniform: gl::types::GLint,
+    light_uniforms: LightUniforms,
     components: Vec<(gl::types::GLint, gl::types::GLsizei)>,
     /// Projection × view (with the background fit) for the active camera.
     view_projection: Mat4,
+    light: ModelLight,
+}
+
+struct LightUniforms {
+    ambient: gl::types::GLint,
+    positions: gl::types::GLint,
+    colors: gl::types::GLint,
+    ranges: gl::types::GLint,
 }
 
 impl ModelRenderer {
@@ -150,12 +264,21 @@ impl ModelRenderer {
             texture,
             position_attribute: bindings.position_attribute as gl::types::GLuint,
             uv_attribute: bindings.uv_attribute as gl::types::GLuint,
+            normal_attribute: bindings.normal_attribute as gl::types::GLuint,
             mvp_uniform: bindings.mvp_uniform,
+            model_uniform: bindings.model_uniform,
             bone_uniform: bindings.bone_uniform,
             texture_uniform: bindings.texture_uniform,
+            light_uniforms: bindings.light,
             components,
             view_projection: crate::math::identity(),
+            light: ModelLight::FULL,
         })
+    }
+
+    /// Light of the active camera (changes with every camera switch).
+    pub fn set_light(&mut self, light: ModelLight) {
+        self.light = light;
     }
 
     /// Validates and returns the camera matrix without changing state, so a
@@ -181,14 +304,22 @@ impl ModelRenderer {
     /// Draws every MD1 component with its bone transform. The caller is
     /// responsible for the depth buffer contents (background masks).
     pub fn render(&self, placement: &Placement, bones: &[Mat4]) {
-        let mvp = multiply(self.view_projection, placement.model_matrix());
+        let model = placement.model_matrix();
+        let mvp = multiply(self.view_projection, model);
         let stride = mem::size_of::<ModelVertex>() as gl::types::GLsizei;
+        let light = &self.light;
         unsafe {
             gl::Enable(gl::DEPTH_TEST);
             gl::DepthFunc(gl::LESS);
             gl::DepthMask(gl::TRUE);
             gl::UseProgram(self.program);
             gl::UniformMatrix4fv(self.mvp_uniform, 1, gl::FALSE, mvp.as_ptr());
+            gl::UniformMatrix4fv(self.model_uniform, 1, gl::FALSE, model.as_ptr());
+            let uniforms = &self.light_uniforms;
+            gl::Uniform3fv(uniforms.ambient, 1, light.ambient.as_ptr());
+            gl::Uniform3fv(uniforms.positions, 3, light.positions.as_ptr().cast());
+            gl::Uniform3fv(uniforms.colors, 3, light.colors.as_ptr().cast());
+            gl::Uniform1fv(uniforms.ranges, 3, light.ranges.as_ptr());
             gl::ActiveTexture(gl::TEXTURE0);
             gl::BindTexture(gl::TEXTURE_2D, self.texture.id());
             gl::Uniform1i(self.texture_uniform, 0);
@@ -211,6 +342,15 @@ impl ModelRenderer {
                 stride,
                 (3 * mem::size_of::<f32>()) as *const _,
             );
+            gl::EnableVertexAttribArray(self.normal_attribute);
+            gl::VertexAttribPointer(
+                self.normal_attribute,
+                3,
+                gl::FLOAT,
+                gl::FALSE,
+                stride,
+                (5 * mem::size_of::<f32>()) as *const _,
+            );
             let neutral = crate::math::identity();
             for (index, &(first, count)) in self.components.iter().enumerate() {
                 let bone = bones.get(index).unwrap_or(&neutral);
@@ -219,6 +359,7 @@ impl ModelRenderer {
             }
             gl::DisableVertexAttribArray(self.position_attribute);
             gl::DisableVertexAttribArray(self.uv_attribute);
+            gl::DisableVertexAttribArray(self.normal_attribute);
             gl::Disable(gl::DEPTH_TEST);
         }
     }
@@ -292,11 +433,13 @@ fn create_model_program() -> Result<ProgramBindings, String> {
     }
     let position_name = CString::new("a_position").map_err(|error| error.to_string())?;
     let uv_name = CString::new("a_uv").map_err(|error| error.to_string())?;
+    let normal_name = CString::new("a_normal").map_err(|error| error.to_string())?;
     unsafe {
         gl::AttachShader(program, vertex_shader);
         gl::AttachShader(program, fragment_shader);
         gl::BindAttribLocation(program, 0, position_name.as_ptr());
         gl::BindAttribLocation(program, 1, uv_name.as_ptr());
+        gl::BindAttribLocation(program, 2, normal_name.as_ptr());
         gl::LinkProgram(program);
     }
     let mut linked = gl::FALSE as gl::types::GLint;
@@ -320,15 +463,29 @@ fn create_model_program() -> Result<ProgramBindings, String> {
         program,
         position_attribute: unsafe { gl::GetAttribLocation(program, position_name.as_ptr()) },
         uv_attribute: unsafe { gl::GetAttribLocation(program, uv_name.as_ptr()) },
+        normal_attribute: unsafe { gl::GetAttribLocation(program, normal_name.as_ptr()) },
         mvp_uniform: uniform("u_mvp")?,
+        model_uniform: uniform("u_model")?,
         bone_uniform: uniform("u_bone")?,
         texture_uniform: uniform("u_texture")?,
+        light: LightUniforms {
+            ambient: uniform("u_ambient")?,
+            positions: uniform("u_light_position")?,
+            colors: uniform("u_light_color")?,
+            ranges: uniform("u_light_range")?,
+        },
     };
     if bindings.position_attribute < 0
         || bindings.uv_attribute < 0
+        || bindings.normal_attribute < 0
         || bindings.mvp_uniform < 0
+        || bindings.model_uniform < 0
         || bindings.bone_uniform < 0
         || bindings.texture_uniform < 0
+        || bindings.light.ambient < 0
+        || bindings.light.positions < 0
+        || bindings.light.colors < 0
+        || bindings.light.ranges < 0
     {
         unsafe { gl::DeleteProgram(program) };
         return Err(
@@ -395,9 +552,58 @@ struct ProgramBindings {
     program: gl::types::GLuint,
     position_attribute: gl::types::GLint,
     uv_attribute: gl::types::GLint,
+    normal_attribute: gl::types::GLint,
     mvp_uniform: gl::types::GLint,
+    model_uniform: gl::types::GLint,
     bone_uniform: gl::types::GLint,
     texture_uniform: gl::types::GLint,
+    light: LightUniforms,
+}
+
+#[cfg(test)]
+mod light_tests {
+    use super::ModelLight;
+    use crate::fileio::lit::CameraLight;
+
+    fn camera_light(ambient: [u8; 3]) -> CameraLight {
+        CameraLight {
+            light_type: [1, 1],
+            colors: [[255, 0, 0], [0, 0, 0], [0, 0, 0]],
+            ambient,
+            positions: [[1000, 0, 0], [0, 0, 0], [0, 0, 0]],
+            brightness: [2000, 0, 0],
+        }
+    }
+
+    #[test]
+    fn ambient_uses_playstation_neutral_128() {
+        let light = ModelLight::from_camera(&camera_light([64, 128, 255]));
+        let far = light.at([-50_000.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        assert_eq!(far[0], 0.5);
+        assert_eq!(far[1], 1.0);
+        assert!((far[2] - 255.0 / 128.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn point_light_uses_lambert_and_linear_falloff() {
+        let light = ModelLight::from_camera(&camera_light([0, 0, 0]));
+        // Colour 255/128, facing the light at half its range: × 0.5.
+        let expected = 255.0 / 128.0 * 0.5;
+        assert!((light.at([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])[0] - expected).abs() < 1e-6);
+        // Facing away: no contribution.
+        assert_eq!(light.at([0.0, 0.0, 0.0], [-1.0, 0.0, 0.0])[0], 0.0);
+        // Beyond the range: no contribution.
+        assert_eq!(light.at([-1500.0, 0.0, 0.0], [1.0, 0.0, 0.0])[0], 0.0);
+        // Unlit channels stay at the ambient value.
+        assert_eq!(light.at([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])[1], 0.0);
+    }
+
+    #[test]
+    fn light_saturates_at_twice_the_texel() {
+        let light = ModelLight::from_camera(&camera_light([255, 255, 255]));
+        assert_eq!(light.at([900.0, 0.0, 0.0], [1.0, 0.0, 0.0])[0], 2.0);
+        assert_eq!(ModelLight::FULL.at([0.0; 3], [0.0; 3]), [1.0, 1.0, 1.0]);
+    }
 }
 
 #[cfg(test)]
