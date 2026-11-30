@@ -218,6 +218,23 @@ impl CameraSwitches {
         }
     }
 
+    /// XZ corners of the switches checked from `camera` (Go
+    /// `NewCameraSwitchDebugVertexBuffer`).
+    pub fn regions_for(&self, camera: usize) -> Vec<[[f32; 2]; 4]> {
+        self.transitions
+            .get(camera)
+            .map_or_else(Vec::new, |indices| {
+                indices
+                    .iter()
+                    .map(|&index| {
+                        self.switches[index]
+                            .corners
+                            .map(|[x, z]| [f32::from(x), f32::from(z)])
+                    })
+                    .collect()
+            })
+    }
+
     /// Go `GetCameraSwitchNewRegion`: the switch the player is standing in.
     pub fn region(&self, position: [f32; 3], camera: usize) -> Option<&CameraSwitch> {
         let floor = floor_number(position[1]);

@@ -15,12 +15,14 @@ use sdl2::{
 };
 
 use crate::animation::{bone_transforms, Animation};
+use crate::debug_geometry::{DebugMesh, DebugScene};
 use crate::fileio::emd::{emd_filename, load_emd, standing_pose};
 use crate::fileio::esp::{parse_room_esp, EspAnimation};
 use crate::fileio::rdt::{RdtCamera, RdtCameraImage, RdtCameraSession, RdtFile};
 use crate::fileio::room_items::{parse_room_object_models, RoomObjectModel};
 use crate::fileio::scd::{load_scripts, Door, ItemAot, Script, AOT_EVENT};
 use crate::fileio::{adt::AdtImage, pld::PldModel};
+use crate::graphics::debug_renderer::DebugRenderer;
 use crate::graphics::mask_renderer::MaskRenderer;
 use crate::graphics::model_renderer::{ModelLight, ModelRenderer, Placement};
 use crate::graphics::renderer::Renderer;
@@ -109,6 +111,19 @@ impl ScriptHost for Gameplay {
     }
 }
 
+/// Go `LoadRDTFile` also reads the room's messages and floor sounds, then
+/// discards them. Rust reads them too and reports what it found.
+fn report_room_data(rdt: &RdtFile) {
+    match crate::fileio::msg::parse_room_messages(rdt) {
+        Ok(messages) => println!("Room messages: {}", messages.len()),
+        Err(error) => eprintln!("Room messages unreadable: {error}"),
+    }
+    match crate::fileio::flr::parse_floor_sounds(rdt) {
+        Ok(sounds) => println!("Floor sound areas: {}", sounds.len()),
+        Err(error) => eprintln!("Floor sounds unreadable: {error}"),
+    }
+}
+
 impl Gameplay {
     /// Reads the room's gameplay sections. A section that cannot be read is
     /// logged and left empty, so the room still opens. The scripts run later,
@@ -122,6 +137,7 @@ impl Gameplay {
             eprintln!("Automatic camera switching disabled: {error}");
             Vec::new()
         });
+        report_room_data(rdt);
         let (init, room) = load_scripts(rdt);
         let script = |result: Result<Script, String>| {
             result.unwrap_or_else(|error| {
@@ -352,6 +368,12 @@ struct ModelScene {
     /// room change.
     enemy_models: HashMap<u8, Option<EnemyModel>>,
     enemy_instances: HashMap<u8, EnemyInstance>,
+    /// Active camera index, for the debug overlay's camera switches.
+    camera_index: usize,
+    /// Go's debug entities, toggled with F1; the renderer is created on the
+    /// first toggle, `Some(None)` if that failed.
+    debug_enabled: bool,
+    debug: Option<Option<DebugRenderer>>,
 }
 
 impl ModelScene {
@@ -378,6 +400,57 @@ impl ModelScene {
         self.upload_objects();
         self.update_sprites(elapsed_seconds);
         self.update_enemies(elapsed_seconds);
+        self.update_debug();
+    }
+
+    /// F1: shows or hides Go's debug entities.
+    fn toggle_debug(&mut self) {
+        self.debug_enabled = !self.debug_enabled;
+        println!(
+            "Debug overlay {}: red collision, magenta slopes, green camera switches, blue doors, cyan items/triggers, yellow enemies",
+            if self.debug_enabled { "on" } else { "off" }
+        );
+    }
+
+    /// Rebuilds the overlay from the current room state (Go builds it at room
+    /// load and on camera changes; Rust follows script changes too).
+    fn update_debug(&mut self) {
+        if !self.debug_enabled {
+            return;
+        }
+        let Some(gameplay) = self.gameplay.as_ref() else {
+            return;
+        };
+        let renderer = self.debug.get_or_insert_with(|| {
+            DebugRenderer::new()
+                .map_err(|error| eprintln!("Debug overlay disabled: {error}"))
+                .ok()
+        });
+        let Some(renderer) = renderer.as_mut() else {
+            return;
+        };
+        let camera_switches = gameplay.switches.regions_for(self.camera_index);
+        let doors: Vec<_> = gameplay.aot.doors.iter().map(|door| door.corners).collect();
+        let triggers: Vec<_> = gameplay
+            .aot
+            .items
+            .iter()
+            .map(|item| item.corners)
+            .chain(gameplay.aot.triggers.iter().map(|trigger| trigger.corners))
+            .collect();
+        let enemies: Vec<_> = gameplay
+            .aot
+            .enemies
+            .iter()
+            .map(|enemy| enemy.position.map(f32::from))
+            .collect();
+        renderer.set_mesh(DebugMesh::build(&DebugScene {
+            collision: &gameplay.collision,
+            camera_switches: &camera_switches,
+            doors: &doors,
+            triggers: &triggers,
+            enemies: &enemies,
+        }));
     }
 
     /// Loads each enemy kind once and animates every enemy placed by
@@ -551,6 +624,7 @@ impl ModelScene {
             sprites.set_camera(camera, view_projection);
         }
         self.camera = Some(*camera);
+        self.camera_index = camera_index;
         self.background = background;
         Ok(())
     }
@@ -599,6 +673,9 @@ impl ModelScene {
         self.renderer.render(&self.overlay.placement, &self.bones);
         if let Some(Some(sprites)) = self.sprites.as_ref() {
             sprites.render();
+        }
+        if let (true, Some(Some(debug))) = (self.debug_enabled, self.debug.as_ref()) {
+            debug.render(&self.view_projection);
         }
     }
 }
@@ -777,6 +854,11 @@ pub fn run_with_ui(source: TextureSource, ui: Option<UiConfig>) -> AppResult<()>
             sprites: None,
             enemy_models: HashMap::new(),
             enemy_instances: HashMap::new(),
+            camera_index: *camera_index,
+            // OBH2_DEBUG_OVERLAY=1 starts with the overlay on (no F1 on the
+            // Console Zero).
+            debug_enabled: std::env::var_os("OBH2_DEBUG_OVERLAY").is_some_and(|value| value == "1"),
+            debug: None,
         };
         if let Some(gameplay) = scene.gameplay.as_mut() {
             gameplay.start_scripts(&mut scene.vm);
@@ -841,6 +923,15 @@ pub fn run_with_ui(source: TextureSource, ui: Option<UiConfig>) -> AppResult<()>
                 }
                 Event::ControllerDeviceRemoved { which, .. } => {
                     controllers.retain(|controller| controller.instance_id() != which);
+                }
+                Event::KeyDown {
+                    keycode: Some(Keycode::F1),
+                    repeat: false,
+                    ..
+                } => {
+                    if let Some(scene) = model_renderer.as_mut() {
+                        scene.toggle_debug();
+                    }
                 }
                 Event::KeyDown {
                     keycode: Some(Keycode::PageUp),

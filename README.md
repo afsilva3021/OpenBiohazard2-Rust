@@ -1,6 +1,6 @@
 # OpenBiohazard2-Rust
 
-Rust migration of [OpenBiohazard2](../OpenBiohazard2). The Go repository is the read-only behavioral reference. The current Rust stage keeps the SDL2/OpenGL ES 2.0 renderer, decodes ADT backgrounds from independent `.adt` files or `roomcut.bin`, and reads RDT room headers and camera records.
+Rust engine for the original Resident Evil 2 PC data, built for the Raspberry Pi Zero 2 W (SDL2, OpenGL ES 2.0) and testable on Windows. It started as a migration of [OpenBiohazard2](https://github.com/samuelyuan/OpenBiohazard2) (Go); since Etapa 19 everything the Go engine does at run time has a Rust equivalent, so the Go code is no longer needed as a reference (see "Go parity status" in [docs/MIGRATION.md](docs/MIGRATION.md)). The game files are never part of this repository: the program reads the user's own copy from `data/`.
 
 The 640×480 SDL2 window uses GLSL ES 1.00, a VBO rectangle made of two triangles, and a direct RGBA texture upload. The image is decoded once at startup, fitted to the drawable framebuffer without changing its aspect ratio, and released with the renderer. The blue clear color and Escape/close controls remain available. With no arguments the application still shows `assets/test_texture.png`.
 
@@ -97,6 +97,7 @@ The menus read `Tit_bg.adt`, `tmojipal.bin`, `type00.adt`, `st0_pl.tim` and `ite
 | Open / close the inventory | Tab | Start |
 | Menu: move / confirm / leave the inventory | Arrows / Enter, Space or Left Ctrl / Tab or Backspace | D-pad / A / Start or B |
 | Previous / next camera (debug) | Page Up / Page Down | — |
+| Debug overlay on/off (Go's debug entities) | F1 | — (set `OBH2_DEBUG_OVERLAY=1`) |
 | Quit | Esc, or Enter+Backspace held 1 s | Start+Select (Back) held 1 s |
 
 What runs in this mode:
@@ -113,9 +114,11 @@ What runs in this mode:
 - **Enemies:** every enemy placed by `SCE_EM_SET` is drawn from its `emd0/EM0xx.EMD` model and `EM0xx.TIM` texture, lit like the player, standing in place in the animation whose frames move the root least. Each enemy kind is loaded once per room and shared by every enemy of that kind. Enemies do not move, attack or block the player (Go has no enemy AI or collision either).
 - **Menus:** title menu (Load Game shows the save screen, New Game, Special with Gallery/Exit, Option does nothing, as in Go) and the inventory screen: player portrait, animated ECG ("fine"), File/Map/Item/Exit tabs and the item grid with Go's blinking cursor. The room is paused while a menu is open.
 - **Doors:** set by the room scripts. Standing in a door's area (or facing it from up to 300 units) and pressing the action button loads the destination room and camera and places the player at the door's exit position, facing away from it.
+- **Debug overlay:** F1 (or `OBH2_DEBUG_OVERLAY=1` at start) draws Go's debug entities over the room: collision shapes (red), ramps and stairs (magenta), camera switches of the active camera (green), doors (blue), item areas and AOT triggers (cyan) and enemy boxes (yellow).
+- **Room data reported at load:** the number of room messages (MSG, decoded with Go's character table) and floor-sound areas (FLR). Go reads both and discards them; nothing shows them yet.
 - **Start position:** Go's debug locations (`game/debug.go`) for ROOM1000, 1010, 1020, 1180, 1190, 11A0 and 11B0 with Go's 180° start rotation. Other rooms cannot be the starting room, but every room is reachable through doors.
 
-Not migrated yet: item names and descriptions, the File and Map screens, saving and loading, the gallery and options, enemy AI, combat and enemy collision, common `CORE00.ESP` sprites, locked doors and keys, door-opening animations, script cutscene commands (player motion, messages, sound) and sound.
+Not in the Go engine either, so not migrated (future work done directly in Rust): sound and music (Go only parses the room VAB and FLR data), message boxes, item names and descriptions, the File and Map screens, real saving and loading, the gallery and options, enemy AI, combat and enemy collision, common `CORE00.ESP` sprites, locked doors and keys, door-opening animations (DO2, only read by Go's command-line tools) and script cutscene commands (player motion, camera moves, sound).
 
 ### Console Zero cartridge
 

@@ -1,5 +1,7 @@
 mod animation;
 mod app;
+mod data_check;
+mod debug_geometry;
 mod fileio;
 mod graphics;
 mod inventory;
@@ -121,6 +123,8 @@ fn run() -> Result<(), String> {
                 .get(1)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("data"));
+            // Go `resource.ValidateFilesExist`: stop before opening a window.
+            data_check::validate(&data)?;
             let common_data = ui::common_data_dir(&data);
             play(
                 &data.join("Pl0").join("Rdt").join("ROOM1000.RDT"),

@@ -490,3 +490,132 @@ Opcodes with an effect: `EVT_END`, `EVT_EXEC`, `IF_START`, `ELSE_START`, `END_IF
 | `cargo test` | Passed: 104 tests, including menu routing, inventory grid navigation, cursor blink, ECG timing and colours, picture composition (transparency, brightness, clipping), back-to-back TIMs and case-insensitive lookup |
 | Local `data/Common/Data` | `Tit_bg.adt` and `type00.adt` 320×240; `tmojipal.bin` 3 TIMs, `st0_pl.tim` 8 TIMs, `itemall.bin` 3 TIMs; main, special, save and inventory screens compose with every pixel covered |
 | Windows runtime | `--game` and `--play` load the menu pictures and run without errors |
+
+## Etapa 19 — remaining Go features
+
+An audit of every non-test Go file outside `cmd/` found four run-time features still missing; Etapa 19 migrates them.
+
+| Go source | Rust | Behavior |
+| --- | --- | --- |
+| `render/debugentity.go`, `geometry/debuggeometry.go`, `scageometry.go`, `circle.go`, `ellipse.go`, `quad.go` | `debug_geometry.rs`, `graphics/debug_renderer.rs` | Go's debug entities: collision shapes (red; rectangles, the three triangles, 8-segment circles and ellipses), ramps and stairs (magenta), the active camera's switch regions (green), doors (blue), item areas and AOT triggers (cyan), enemy boxes 1200×3200×1200 shifted down by half their height (yellow); Go's colours and alpha |
+| `fileio/rdt_msg.go` | `fileio/msg.rs` | Offset table at RDT offset 13, Go's 6×16 character table, 0xF3 `?`, 0xFC line break, other codes ≥ 96 dropped; last message ends at 0xFE or after 200 bytes |
+| `fileio/rdt_flr.go` | `fileio/flr.rs` | Count + 12-byte records at RDT offset 11 |
+| `resource/validation.go`, `resource/paths.go` | `data_check.rs` | `--game` checks Go's core folders and critical files before opening a window |
+
+Not migrated, because Go does not use them at run time: `fileio/do2.go` and `fileio/sap.go` (read only by the `cmd/` tools), `fileio/vab.go` / `rdt_vab.go` (Go parses the room sound bank only to validate it and plays no sound), `script/scriptdebug.go` and `scriptopcodedocs.go` (Go's script trace printer), `fileio/streamreader.go` (Rust reads from byte slices), and the `DEBUG_DUMP` JSON dump (disabled in Go by `enableDebugDump = false`).
+
+### Intentional differences from Go
+
+- **The overlay is optional.** Go always draws its debug entities over the game. Rust draws them only after F1, or from the start with `OBH2_DEBUG_OVERLAY=1` (the Console Zero has no F1 key). They are drawn last, blended, without depth test, so the masks never hide them.
+- **The overlay follows the scripts.** Go builds it when a room loads and on camera changes. Rust rebuilds it every frame while it is on, so script changes (new doors, removed collision) show at once. The VBO only grows, so this costs no allocation once a room is drawn.
+- **Messages and floor sounds are kept, not discarded.** Go decodes and throws them away. Rust reports their count at room load; the parsers return them for a future message box and audio stage. An unreadable section is logged instead of failing the room.
+- **The data check lists every missing entry** instead of stopping at the first. Names match without regard to case, and `Data`/`DATP` and `Rdt`/`RDP` are both accepted (Go hard-codes `DATP` and `RDP`). Only `--game` checks; `--play` and the diagnostic modes open the given files directly with contextual errors.
+
+### Validation
+
+| Check | Result |
+| --- | --- |
+| `cargo test` | Passed: 113 tests, including every collision shape's vertex count, slopes, overlay colour order, enemy box extents, MSG decoding and offset table errors, FLR records, and the data check on synthetic trees |
+| Real data scan (125 rooms) | Every MSG and FLR section reads: 1067 messages, 349 floor-sound areas; the collision overlay of all rooms is 8535 triangles |
+| Windows runtime | `--play` ROOM1000 with `OBH2_DEBUG_OVERLAY=1` and `--game` run without shader or data errors; `--game` reports "Game data check passed"; a folder without game data is rejected with the full list of missing entries |
+
+## Go parity status
+
+Every non-test Go file outside `cmd/` is listed below. Each one is migrated, or not needed because Go itself does not use it at run time. The Rust engine therefore no longer needs the Go code as a reference for anything the Go engine does; further features (sound, message boxes, combat, enemy AI, cutscenes, saving) are not in Go and are new Rust work.
+
+| Go file | Status | Rust |
+| --- | --- | --- |
+| `client/inputhandler.go` | Migrated | `app.rs` `read_input`, `read_menu_buttons` (SDL keyboard + game controller); Go's `DEBUG_DUMP` key is off in Go (`enableDebugDump = false`) and not migrated |
+| `client/windowhandler.go` | Migrated | `app.rs` `run` (SDL2 window, GL context, frame timer) |
+| `fileio/adt.go` | Migrated | `fileio/adt.rs` |
+| `fileio/bin.go` | Migrated | `fileio/bin.rs` |
+| `fileio/bitreader.go` | Migrated | `fileio/bitreader.rs` |
+| `fileio/do2.go` | Not used by Go at run time | only `cmd/` tools read door models; no door animation in Go |
+| `fileio/edd.go` | Migrated | `fileio/pld.rs` `parse_edd` |
+| `fileio/emd.go` | Migrated | `fileio/emd.rs` (Etapa 17) |
+| `fileio/emr.go` | Migrated | `fileio/pld.rs` `parse_emr_frames` |
+| `fileio/esp.go` | Migrated | `fileio/esp.rs` (Etapa 16) |
+| `fileio/md1.go` | Migrated | `fileio/pld.rs` MD1 geometry, normals |
+| `fileio/pld.go` | Migrated | `fileio/pld.rs` |
+| `fileio/rdt.go` | Migrated | `fileio/rdt.rs` plus the section readers below |
+| `fileio/rdt_esp.go` | Migrated | `fileio/esp.rs` `parse_room_esp` |
+| `fileio/rdt_flr.go` | Migrated | `fileio/flr.rs` (Etapa 19); Go reads and discards it |
+| `fileio/rdt_lit.go` | Migrated | `fileio/lit.rs` (Etapa 14) |
+| `fileio/rdt_msg.go` | Migrated | `fileio/msg.rs` (Etapa 19); Go decodes and discards it |
+| `fileio/rdt_pri.go` | Migrated | `fileio/rdt.rs` `parse_pri_masks` |
+| `fileio/rdt_rid.go` | Migrated | `fileio/rdt.rs` cameras |
+| `fileio/rdt_rvd.go` | Migrated | `world.rs` `parse_rvd` |
+| `fileio/rdt_sca.go` | Migrated | `world.rs` `parse_sca` |
+| `fileio/rdt_scd.go` | Migrated | `fileio/scd.rs` (Etapas 12–13) |
+| `fileio/rdt_vab.go` | Not needed | Go parses the room sound bank only to validate it and plays no sound; a Rust audio stage would need a full VAB/VAG decoder, not this check |
+| `fileio/sap.go` | Not used by Go at run time | only `cmd/` tools convert SAP to WAV |
+| `fileio/streamreader.go` | Not needed | Rust reads little-endian fields from byte slices with bounds checks |
+| `fileio/tim.go` | Migrated | `fileio/tim.rs` |
+| `fileio/vab.go` | Not needed | see `rdt_vab.go` |
+| `game/debug.go` | Migrated | `main.rs` `go_diagnostic_player_transform` |
+| `game/gamemain.go` | Migrated | `app.rs` camera and room switching |
+| `game/player.go` | Migrated | `world.rs` `Player` |
+| `game/roomscript.go` | Migrated | `fileio/scd.rs`, `fileio/rdt.rs` (room file name, roomcut index) |
+| `geometry/circle.go` | Migrated | `debug_geometry.rs` (Etapa 19) |
+| `geometry/coordinate_utils.go` | Not needed | Go maps 2D entity pixels to NDC and UV; Rust composes the 320×240 menu screen on the CPU (`ui/image.rs`) and fits it with `graphics/renderer.rs` |
+| `geometry/debuggeometry.go` | Migrated | `debug_geometry.rs` (Etapa 19) |
+| `geometry/ellipse.go` | Migrated | `debug_geometry.rs` (Etapa 19) |
+| `geometry/md1geometry.go` | Migrated | `fileio/pld.rs` (UV page offset, normals) |
+| `geometry/quad.go` | Migrated | `debug_geometry.rs`, `scd::quad_contains` |
+| `geometry/scageometry.go` | Migrated | `debug_geometry.rs` `sloped_surface` |
+| `geometry/triangle.go` | Migrated | `fileio/pld.rs` triangle expansion |
+| `main.go` | Migrated | `main.rs` (`--game`, `--play`, data check) |
+| `render/AnimatedEntity.go` | Migrated | `animation.rs`, `graphics/model_renderer.rs` |
+| `render/StaticEntity.go` | Migrated | `graphics/model_renderer.rs` `from_mesh` (room objects) |
+| `render/animation.go` | Migrated | `animation.rs` |
+| `render/camera.go` | Migrated | `graphics/model_renderer.rs` camera matrices, `math.rs` |
+| `render/cameramask.go` | Migrated | `graphics/mask_renderer.rs` |
+| `render/constants.go` | Migrated | renderer constants in `graphics/` |
+| `render/debugentity.go` | Migrated | `graphics/debug_renderer.rs` + `debug_geometry.rs` (Etapa 19, F1) |
+| `render/enemyentity.go` | Migrated | `app.rs` enemy models (Etapa 17) |
+| `render/enemygroupentity.go` | Migrated | `app.rs` enemy models (Etapa 17) |
+| `render/enemyrenderer.go` | Migrated | `app.rs` enemy models (Etapa 17) |
+| `render/entity2d.go` | Migrated | `ui/image.rs` screen composition + `graphics/renderer.rs` (Etapa 18) |
+| `render/item.go` | Migrated | `fileio/room_items.rs`, `app.rs` (Etapa 15) |
+| `render/opengl_renderer.go` | Migrated | `graphics/*_renderer.rs` |
+| `render/rendermain.go` | Migrated | `app.rs` `ModelScene::render` |
+| `render/room.go` | Migrated | `fileio/room_items.rs`, `fileio/esp.rs` |
+| `render/scenesystem.go` | Migrated | `app.rs` `ModelScene` |
+| `render/screenimagemanager.go` | Migrated | `ui/` (Etapa 18) |
+| `render/sprite.go` | Migrated | `graphics/sprite_renderer.rs` (Etapa 16; Go leaves its call commented out) |
+| `render/texture.go` | Migrated | `graphics/texture.rs` |
+| `render/viewsystem.go` | Migrated | `graphics/model_renderer.rs` projection |
+| `resource/image16bit.go` | Migrated | `fileio/adt.rs`, `ui/image.rs` |
+| `resource/loader.go` | Migrated | `ui/image.rs` |
+| `resource/paths.go` | Migrated | `data_check.rs`, `ui/mod.rs` (case-insensitive, `Data`/`DATP`, `Rdt`/`RDP`) |
+| `resource/validation.go` | Migrated | `data_check.rs` (Etapa 19, `--game`) |
+| `script/script.go` | Migrated | `script/mod.rs` (Etapa 13) |
+| `script/scriptanimation.go` | Migrated | `script/mod.rs` |
+| `script/scriptaot.go` | Migrated | `script/aot.rs` |
+| `script/scriptcalculator.go` | Migrated | `script/mod.rs` |
+| `script/scriptcontrolflow.go` | Migrated | `script/mod.rs` |
+| `script/scriptdebug.go` | Not needed | Go's script trace printing; Rust logs script errors per thread |
+| `script/scriptevent.go` | Migrated | `script/mod.rs` |
+| `script/scriptopcodedocs.go` | Not needed | opcode names for Go's debug printer |
+| `script/scriptsprite.go` | Migrated | `script/aot.rs` sprites |
+| `script/scriptthread.go` | Migrated | `script/mod.rs` |
+| `shader/shader.go` | Migrated | GLSL ES 1.00 shaders in each `graphics/*_renderer.rs` |
+| `shader/shadersystem.go` | Migrated | uniform locations in each `graphics/*_renderer.rs` |
+| `state/gamestate.go` | Migrated | `app.rs` main loop (room load, scripts, events, debug entities) |
+| `state/gamestatemanager.go` | Migrated | `ui/` `MenuFlow` (Etapa 18) |
+| `state/inputhandler.go` | Migrated | `app.rs` input |
+| `state/inventorymenustate.go` | Migrated | `ui/` (Etapa 18) |
+| `state/loadsavemenustate.go` | Migrated | `ui/` (Etapa 18; Go saves nothing either) |
+| `state/mainmenustate.go` | Migrated | `ui/` (Etapa 18) |
+| `state/specialmenustate.go` | Migrated | `ui/` (Etapa 18) |
+| `ui/inventorymanager.go` | Migrated | `inventory.rs` (Etapa 15) |
+| `ui/inventorymenu.go` | Migrated | `ui/menu.rs` |
+| `ui/menu.go` | Migrated | `ui/menu.rs` |
+| `ui/menuplayerhealth.go` | Migrated | `ui/health.rs` |
+| `ui_render/menuinventory.go` | Migrated | `ui/screens.rs` |
+| `ui_render/menumain.go` | Migrated | `ui/screens.rs` |
+| `ui_render/menusave.go` | Migrated | `ui/screens.rs` |
+| `world/aot.go` | Migrated | `script/aot.rs` |
+| `world/cameraswitch.go` | Migrated | `world.rs` `CameraSwitches` |
+| `world/collision.go` | Migrated | `world.rs` |
+| `world/gameworld.go` | Migrated | `app.rs` `Gameplay` |
