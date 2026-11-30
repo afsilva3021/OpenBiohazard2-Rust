@@ -108,7 +108,7 @@ fn run() -> Result<(), String> {
                 "PLD placement: Go debug start position {position:?}, yaw={yaw_degrees}° (not a gameplay spawn)"
             );
             print_rdt(&rdt);
-            let gameplay = load_gameplay(&rdt, position, yaw_degrees);
+            let gameplay = app::Gameplay::load(&rdt, position, yaw_degrees);
             let mut session = fileio::rdt::RdtCameraSession::open(rdt, &bin_path, camera_index)?;
             let initial = session.load_camera(camera_index)?;
             app::report_camera(&session, &initial)?;
@@ -268,33 +268,6 @@ fn go_diagnostic_player_transform(rdt: &fileio::rdt::RdtFile) -> Result<([f32; 3
         }
     };
     Ok((position, 180.0))
-}
-
-/// SCA collision and RVD camera switches. A room whose sections cannot be
-/// read still opens, just without walls or automatic camera changes.
-fn load_gameplay(
-    rdt: &fileio::rdt::RdtFile,
-    position: [f32; 3],
-    yaw_degrees: f32,
-) -> app::Gameplay {
-    let collision = world::parse_sca(rdt).unwrap_or_else(|error| {
-        eprintln!("Collision disabled: {error}");
-        Vec::new()
-    });
-    let switches = world::parse_rvd(rdt).unwrap_or_else(|error| {
-        eprintln!("Automatic camera switching disabled: {error}");
-        Vec::new()
-    });
-    println!(
-        "Gameplay: {} collision shapes, {} camera-switch regions",
-        collision.len(),
-        switches.len()
-    );
-    app::Gameplay {
-        player: world::Player::new(position, yaw_degrees),
-        collision,
-        switches: world::CameraSwitches::new(switches, rdt.cameras.len()),
-    }
 }
 
 fn print_rdt(rdt: &fileio::rdt::RdtFile) {

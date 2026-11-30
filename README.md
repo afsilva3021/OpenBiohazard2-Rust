@@ -84,6 +84,7 @@ SDL_VIDEODRIVER=kmsdrm ./target/release/openbiohazard2-rust --play data/Pl0/Rdt/
 | --- | --- | --- |
 | Walk forward / backward | Up / Down | D-pad or left stick |
 | Turn | Left / Right | D-pad or left stick |
+| Open a door (stand in its area) | Space or Left Ctrl | A |
 | Previous / next camera (debug) | Page Up / Page Down | — |
 | Quit | Esc, or Enter+Backspace held 1 s | Start+Select (Back) held 1 s |
 
@@ -94,9 +95,10 @@ What runs in this mode:
 - **Camera masks:** PRI tiles from the RDT and the mask TIM stored after the background in `roomcut.bin` are drawn into the depth buffer at Go's `depth × 32` distance, so the player walks behind scenery.
 - **Collision:** SCA rectangles, triangles, circles and ellipses per floor, plus ramps/stairs height and box climbing (Go `world/collision.go`).
 - **Camera switching:** RVD regions switch to the region's `cam1` when the player enters them (Go `world/cameraswitch.go`).
-- **Start position:** Go's debug locations (`game/debug.go`) for ROOM1000, 1010, 1020, 1180, 1190, 11A0 and 11B0 with Go's 180° start rotation. Other rooms are rejected until script-driven spawns are migrated.
+- **Doors:** `DOOR_AOT_SET` / `DOOR_AOT_SET_4P` from the room's init script (SCD). Standing in a door's area and pressing the action button loads the destination room and camera and places the player at the door's exit position, facing away from it.
+- **Start position:** Go's debug locations (`game/debug.go`) for ROOM1000, 1010, 1020, 1180, 1190, 11A0 and 11B0 with Go's 180° start rotation. Other rooms cannot be the starting room, but every room is reachable through doors.
 
-Not migrated yet: doors and room transitions (SCD scripts/AOT), items, enemies, environment lighting (RDT LIT; the model is shown at full texture brightness), sound and menus.
+Not migrated yet: the room-script VM (conditions, events, cutscenes), locked doors and keys, door-opening animations, items, enemies, environment lighting (RDT LIT; the model is shown at full texture brightness), sound and menus.
 
 ### Console Zero cartridge
 

@@ -8,16 +8,24 @@ use sdl2::{
 };
 
 use crate::animation::{bone_transforms, Animation};
-use crate::fileio::rdt::{RdtCameraImage, RdtCameraSession};
+use crate::fileio::rdt::{RdtCameraImage, RdtCameraSession, RdtFile};
+use crate::fileio::scd::{parse_doors, Door};
 use crate::fileio::{adt::AdtImage, pld::PldModel};
 use crate::graphics::mask_renderer::MaskRenderer;
 use crate::graphics::model_renderer::{ModelRenderer, Placement};
 use crate::graphics::renderer::Renderer;
 use crate::math::Mat4;
-use crate::world::{CameraSwitches, CollisionEntity, Player, PlayerInput};
+use crate::world::{
+    parse_rvd, parse_sca, script_direction_degrees, CameraSwitches, CollisionEntity, Player,
+    PlayerInput,
+};
 
 const WINDOW_WIDTH: u32 = 640;
 const WINDOW_HEIGHT: u32 = 480;
+/// Distance in front of the player probed for door areas. Measured on the
+/// local stage data: doors reachable from free floor rise from 181/245 with
+/// the centre only to 211/245 at 300 units, with little gain beyond.
+const DOOR_REACH: f32 = 300.0;
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
@@ -37,11 +45,65 @@ pub struct ModelOverlay {
     pub placement: Placement,
 }
 
-/// Room gameplay: player, SCA collision and RVD camera switches.
+/// Room gameplay: player, SCA collision, RVD camera switches and SCD doors.
 pub struct Gameplay {
     pub player: Player,
     pub collision: Vec<CollisionEntity>,
     pub switches: CameraSwitches,
+    pub doors: Vec<Door>,
+}
+
+impl Gameplay {
+    /// Reads the room's gameplay sections. A section that cannot be read is
+    /// logged and left empty, so the room still opens.
+    pub fn load(rdt: &RdtFile, position: [f32; 3], yaw_degrees: f32) -> Self {
+        let collision = parse_sca(rdt).unwrap_or_else(|error| {
+            eprintln!("Collision disabled: {error}");
+            Vec::new()
+        });
+        let switches = parse_rvd(rdt).unwrap_or_else(|error| {
+            eprintln!("Automatic camera switching disabled: {error}");
+            Vec::new()
+        });
+        let doors = parse_doors(rdt).unwrap_or_else(|error| {
+            eprintln!("Doors disabled: {error}");
+            Vec::new()
+        });
+        println!(
+            "Gameplay: {} collision shapes, {} camera-switch regions, {} doors",
+            collision.len(),
+            switches.len(),
+            doors.len()
+        );
+        for door in &doors {
+            println!(
+                "  door AOT {}: -> {} camera {}, position {:?}, direction {}",
+                door.aot,
+                door.room_filename(rdt.identity.map_or(0, |identity| identity.player)),
+                door.camera,
+                door.next_position,
+                door.next_dir
+            );
+        }
+        Self {
+            player: Player::new(position, yaw_degrees),
+            collision,
+            switches: CameraSwitches::new(switches, rdt.cameras.len()),
+            doors,
+        }
+    }
+
+    /// Go `GetDoorNearPlayer`, extended with a point in front of the player.
+    /// Most door areas overlap a wall, and the player's centre stops at the
+    /// wall edge: in ROOM1010 the wall starts 21 units before the door back
+    /// to ROOM1000, so the centre alone can never reach it. Checking
+    /// `DOOR_REACH` units ahead too, the player opens a door by facing it.
+    fn door_at_player(&self) -> Option<&Door> {
+        let points = [self.player.position, self.player.point_ahead(DOOR_REACH)];
+        points
+            .iter()
+            .find_map(|&[x, _, z]| self.doors.iter().find(|door| door.contains(x, z)))
+    }
 }
 
 /// Animated model state owned by the event loop.
@@ -260,6 +322,7 @@ pub fn run(source: TextureSource) -> AppResult<()> {
     let controller_subsystem = sdl.game_controller().ok();
     let mut controllers: Vec<GameController> = Vec::new();
     let mut exit_hold_seconds = 0.0_f64;
+    let mut action_was_down = false;
 
     'main_loop: loop {
         for event in events.poll_iter() {
@@ -386,7 +449,18 @@ pub fn run(source: TextureSource) -> AppResult<()> {
                     change_camera(active, &mut renderer, Some(scene), target);
                 }
             }
+            let action_pressed = input.action && !action_was_down;
+            let door = scene
+                .gameplay
+                .as_ref()
+                .filter(|_| action_pressed)
+                .and_then(Gameplay::door_at_player)
+                .cloned();
+            if let Some(door) = door {
+                change_room(active, &mut renderer, scene, &door);
+            }
         }
+        action_was_down = input.action;
 
         renderer.render();
         if let Some(scene) = model_renderer.as_mut() {
@@ -416,6 +490,8 @@ fn read_input(events: &sdl2::EventPump, controllers: &[GameController]) -> (Play
         backward: keys.is_scancode_pressed(Scancode::Down),
         left: keys.is_scancode_pressed(Scancode::Left),
         right: keys.is_scancode_pressed(Scancode::Right),
+        action: keys.is_scancode_pressed(Scancode::Space)
+            || keys.is_scancode_pressed(Scancode::LCtrl),
     };
     let mut exit_combo =
         keys.is_scancode_pressed(Scancode::Return) && keys.is_scancode_pressed(Scancode::Backspace);
@@ -427,6 +503,7 @@ fn read_input(events: &sdl2::EventPump, controllers: &[GameController]) -> (Play
         input.backward |= pad.button(Button::DPadDown) || y > DEAD_ZONE;
         input.left |= pad.button(Button::DPadLeft) || x < -DEAD_ZONE;
         input.right |= pad.button(Button::DPadRight) || x > DEAD_ZONE;
+        input.action |= pad.button(Button::A);
         exit_combo |= pad.button(Button::Start) && pad.button(Button::Back);
     }
     (input, exit_combo)
@@ -641,6 +718,80 @@ fn change_camera(
         Err(error) => eprintln!(
             "Could not switch to camera {next_camera}; keeping camera {} and its texture: {error}",
             *current_camera
+        ),
+    }
+}
+
+/// Opens `door`: loads its room, camera and gameplay sections, then places
+/// the player at the door's destination (Go `HandleRoomSwitch`). On any error
+/// the current room stays active.
+fn change_room(
+    active_camera: &mut (RdtCameraSession, usize),
+    renderer: &mut Renderer,
+    scene: &mut ModelScene,
+    door: &Door,
+) {
+    let current = active_camera.0.rdt();
+    let player = current.identity.map_or(0, |identity| identity.player);
+    let path = current.path().with_file_name(door.room_filename(player));
+    let archive_path = active_camera.0.archive_path().to_path_buf();
+    let camera_index = usize::from(door.camera);
+    if door.key_id != 0 {
+        println!(
+            "Door AOT {} needs key {}; the inventory is not migrated, so it opens anyway",
+            door.aot, door.key_id
+        );
+    }
+
+    let loaded = (|| {
+        let rdt = RdtFile::open(&path)?;
+        let yaw = script_direction_degrees(door.next_dir);
+        let gameplay = Gameplay::load(&rdt, door.next_position, yaw);
+        let mut session = RdtCameraSession::open(rdt, &archive_path, camera_index)?;
+        let selection = session.load_camera(camera_index)?;
+        Ok::<_, String>((session, selection, gameplay))
+    })();
+    let result = loaded.and_then(|(session, selection, gameplay)| {
+        let description = format!(
+            "{} camera {camera_index} -> {} entry {}",
+            path.display(),
+            archive_path.display(),
+            selection.image_index
+        );
+        renderer.replace_texture(
+            selection.image.width(),
+            selection.image.height(),
+            selection.image.to_rgba(),
+            &description,
+        )?;
+        let aspect = selection.image.width() as f32 / selection.image.height() as f32;
+        scene.set_camera(
+            session.rdt(),
+            camera_index,
+            selection.image.clone(),
+            aspect,
+            renderer.fit_scale(),
+        )?;
+        Ok((session, selection, gameplay))
+    });
+
+    match result {
+        Ok((session, selection, gameplay)) => {
+            report_camera(&session, &selection).ok();
+            println!(
+                "Entered {} through door AOT {}: position {:?}, yaw {:.1}°",
+                path.display(),
+                door.aot,
+                gameplay.player.position,
+                gameplay.player.rotation_degrees
+            );
+            scene.gameplay = Some(gameplay);
+            *active_camera = (session, camera_index);
+        }
+        Err(error) => eprintln!(
+            "Could not open door AOT {} to {}; staying in the current room: {error}",
+            door.aot,
+            path.display()
         ),
     }
 }
