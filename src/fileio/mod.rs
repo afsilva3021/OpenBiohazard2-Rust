@@ -1,7 +1,13 @@
 pub mod adt;
 pub mod bin;
 mod bitreader;
+pub mod emd;
+pub mod esp;
+pub mod flr;
+pub mod lit;
+pub mod msg;
 pub mod pld;
 pub mod rdt;
+pub mod room_items;
 pub mod scd;
 pub mod tim;

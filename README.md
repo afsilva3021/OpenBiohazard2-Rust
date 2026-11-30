@@ -1,6 +1,6 @@
 # OpenBiohazard2-Rust
 
-Rust migration of [OpenBiohazard2](../OpenBiohazard2). The Go repository is the read-only behavioral reference. The current Rust stage keeps the SDL2/OpenGL ES 2.0 renderer, decodes ADT backgrounds from independent `.adt` files or `roomcut.bin`, and reads RDT room headers and camera records.
+Rust engine for the original Resident Evil 2 PC data, built for the Raspberry Pi Zero 2 W (SDL2, OpenGL ES 2.0) and testable on Windows. It started as a migration of [OpenBiohazard2](https://github.com/samuelyuan/OpenBiohazard2) (Go); since Etapa 19 everything the Go engine does at run time has a Rust equivalent, so the Go code is no longer needed as a reference (see "Go parity status" in [docs/MIGRATION.md](docs/MIGRATION.md)). The game files are never part of this repository: the program reads the user's own copy from `data/`.
 
 The 640×480 SDL2 window uses GLSL ES 1.00, a VBO rectangle made of two triangles, and a direct RGBA texture upload. The image is decoded once at startup, fitted to the drawable framebuffer without changing its aspect ratio, and released with the renderer. The blue clear color and Escape/close controls remain available. With no arguments the application still shows `assets/test_texture.png`.
 
@@ -80,12 +80,24 @@ SDL_VIDEODRIVER=kmsdrm ./target/release/openbiohazard2-rust --play data/Pl0/Rdt/
 
 `--rdt-model` is kept as an alias of `--play`.
 
+To start on the title menu instead, as Go does, use `--game` (the data folder defaults to `data`). **New Game** starts ROOM1000 at Go's debug start position:
+
+```bash
+SDL_VIDEODRIVER=kmsdrm ./target/release/openbiohazard2-rust --game
+SDL_VIDEODRIVER=kmsdrm ./target/release/openbiohazard2-rust --game /path/to/data
+```
+
+The menus read `Tit_bg.adt`, `tmojipal.bin`, `type00.adt`, `st0_pl.tim` and `itemall.bin` from `data/Common/Data` (or `DATP`, any capitalization). Without them the game still runs, only the menus are disabled.
+
 | Input | Keyboard | Controller |
 | --- | --- | --- |
 | Walk forward / backward | Up / Down | D-pad or left stick |
 | Turn | Left / Right | D-pad or left stick |
-| Open a door (stand in its area) | Space or Left Ctrl | A |
+| Pick up an item / open a door (stand in its area or face it) | Space or Left Ctrl | A |
+| Open / close the inventory | Tab | Start |
+| Menu: move / confirm / leave the inventory | Arrows / Enter, Space or Left Ctrl / Tab or Backspace | D-pad / A / Start or B |
 | Previous / next camera (debug) | Page Up / Page Down | — |
+| Debug overlay on/off (Go's debug entities) | F1 | — (set `OBH2_DEBUG_OVERLAY=1`) |
 | Quit | Esc, or Enter+Backspace held 1 s | Start+Select (Back) held 1 s |
 
 What runs in this mode:
@@ -95,10 +107,18 @@ What runs in this mode:
 - **Camera masks:** PRI tiles from the RDT and the mask TIM stored after the background in `roomcut.bin` are drawn into the depth buffer at Go's `depth × 32` distance, so the player walks behind scenery.
 - **Collision:** SCA rectangles, triangles, circles and ellipses per floor, plus ramps/stairs height and box climbing (Go `world/collision.go`).
 - **Camera switching:** RVD regions switch to the region's `cam1` when the player enters them (Go `world/cameraswitch.go`).
-- **Doors:** `DOOR_AOT_SET` / `DOOR_AOT_SET_4P` from the room's init script (SCD). Standing in a door's area and pressing the action button loads the destination room and camera and places the player at the door's exit position, facing away from it.
+- **Room scripts:** the SCD script VM runs the init script when a room loads and the room script at 30 script frames per second (conditions, flags, variables, loops, switch, sub-functions, event threads). Flags and variables persist across rooms. Scripts place doors, items, triggers, sprites, enemies and objects, change the camera, move the player and remove collision shapes. Event triggers start when the player enters them.
+- **Lighting:** each camera's RDT LIT record lights the model per vertex: ambient colour plus three point lights (Lambert, linear falloff), with PlayStation modulation where 128 leaves the texture unchanged. The light changes with every camera switch.
+- **Room objects and items:** object models from the RDT (offset 10) are drawn where `OBJ_MODEL_SET` places them, lit like the player. The action button takes an item in reach into the inventory (Go's starting hand gun, knife and lighter, 11 slots); the item and its model then stay gone, also after leaving and re-entering the room. The console prints the inventory.
+- **Sprites:** effect sprites (fire, smoke, sparks) from the room's ESP sheets (RDT offsets 18–20) are drawn where `SCE_ESPR_ON` places them, as 2048-unit billboards facing the camera, one frame every 0.5 s as in Go. Transparent pixels write no depth, so camera masks hide sprites behind scenery. Common effects from `CORE00.ESP` (ids 0–7) are not drawn yet.
+- **Enemies:** every enemy placed by `SCE_EM_SET` is drawn from its `emd0/EM0xx.EMD` model and `EM0xx.TIM` texture, lit like the player, standing in place in the animation whose frames move the root least. Each enemy kind is loaded once per room and shared by every enemy of that kind. Enemies do not move, attack or block the player (Go has no enemy AI or collision either).
+- **Menus:** title menu (Load Game shows the save screen, New Game, Special with Gallery/Exit, Option does nothing, as in Go) and the inventory screen: player portrait, animated ECG ("fine"), File/Map/Item/Exit tabs and the item grid with Go's blinking cursor. The room is paused while a menu is open.
+- **Doors:** set by the room scripts. Standing in a door's area (or facing it from up to 300 units) and pressing the action button loads the destination room and camera and places the player at the door's exit position, facing away from it.
+- **Debug overlay:** F1 (or `OBH2_DEBUG_OVERLAY=1` at start) draws Go's debug entities over the room: collision shapes (red), ramps and stairs (magenta), camera switches of the active camera (green), doors (blue), item areas and AOT triggers (cyan) and enemy boxes (yellow).
+- **Room data reported at load:** the number of room messages (MSG, decoded with Go's character table) and floor-sound areas (FLR). Go reads both and discards them; nothing shows them yet.
 - **Start position:** Go's debug locations (`game/debug.go`) for ROOM1000, 1010, 1020, 1180, 1190, 11A0 and 11B0 with Go's 180° start rotation. Other rooms cannot be the starting room, but every room is reachable through doors.
 
-Not migrated yet: the room-script VM (conditions, events, cutscenes), locked doors and keys, door-opening animations, items, enemies, environment lighting (RDT LIT; the model is shown at full texture brightness), sound and menus.
+Not in the Go engine either, so not migrated (future work done directly in Rust): sound and music (Go only parses the room VAB and FLR data), message boxes, item names and descriptions, the File and Map screens, real saving and loading, the gallery and options, enemy AI, combat and enemy collision, common `CORE00.ESP` sprites, locked doors and keys, door-opening animations (DO2, only read by Go's command-line tools) and script cutscene commands (player motion, camera moves, sound).
 
 ### Console Zero cartridge
 

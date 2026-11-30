@@ -1,4 +1,11 @@
-use std::{error::Error, ffi::CStr, io, path::PathBuf};
+use std::{
+    collections::HashMap,
+    error::Error,
+    ffi::CStr,
+    io,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use sdl2::{
     controller::{Axis, Button, GameController},
@@ -8,13 +15,26 @@ use sdl2::{
 };
 
 use crate::animation::{bone_transforms, Animation};
-use crate::fileio::rdt::{RdtCameraImage, RdtCameraSession, RdtFile};
-use crate::fileio::scd::{parse_doors, Door};
+use crate::debug_geometry::{DebugMesh, DebugScene};
+use crate::fileio::emd::{emd_filename, load_emd, standing_pose};
+use crate::fileio::esp::{parse_room_esp, EspAnimation};
+use crate::fileio::rdt::{RdtCamera, RdtCameraImage, RdtCameraSession, RdtFile};
+use crate::fileio::room_items::{parse_room_object_models, RoomObjectModel};
+use crate::fileio::scd::{load_scripts, Door, ItemAot, Script, AOT_EVENT};
 use crate::fileio::{adt::AdtImage, pld::PldModel};
+use crate::graphics::debug_renderer::DebugRenderer;
 use crate::graphics::mask_renderer::MaskRenderer;
-use crate::graphics::model_renderer::{ModelRenderer, Placement};
+use crate::graphics::model_renderer::{ModelLight, ModelRenderer, Placement};
 use crate::graphics::renderer::Renderer;
+use crate::graphics::sprite_renderer::SpriteRenderer;
+use crate::inventory::Inventory;
 use crate::math::Mat4;
+use crate::script::{
+    aot::{AotManager, NO_MODEL},
+    ScriptHost, ScriptVm,
+};
+use crate::ui::menu::MenuInput;
+use crate::ui::{GameState, MenuFlow, MenuResources};
 use crate::world::{
     parse_rvd, parse_sca, script_direction_degrees, CameraSwitches, CollisionEntity, Player,
     PlayerInput,
@@ -45,17 +65,69 @@ pub struct ModelOverlay {
     pub placement: Placement,
 }
 
-/// Room gameplay: player, SCA collision, RVD camera switches and SCD doors.
+/// Room gameplay: player, SCA collision, RVD camera switches and the room
+/// scripts with the objects they place (doors, items, triggers, ...).
 pub struct Gameplay {
     pub player: Player,
     pub collision: Vec<CollisionEntity>,
     pub switches: CameraSwitches,
-    pub doors: Vec<Door>,
+    pub aot: AotManager,
+    init_script: Rc<Script>,
+    room_script: Rc<Script>,
+    camera_count: usize,
+    /// Camera asked for by the script (`CUT_CHG`), applied by the event loop.
+    camera_request: Option<usize>,
+    /// Event trigger slot the player stood in on the previous frame.
+    last_event: Option<u8>,
+    player_number: u8,
+    /// Room object models (RDT offset 10), indexed by `OBJ_MODEL_SET`'s
+    /// object index as in Go's `ItemModelData`.
+    object_models: Vec<Option<RoomObjectModel>>,
+    /// ESP sprite sheets (RDT offsets 18–20) for `SCE_ESPR_ON` sprites.
+    sprite_sheets: Vec<EspAnimation>,
+    /// `emd0` folder next to the RDT folder (enemy `EM0xx.EMD` / `.TIM`).
+    emd_dir: Option<PathBuf>,
+}
+
+impl ScriptHost for Gameplay {
+    fn aot(&mut self) -> &mut AotManager {
+        &mut self.aot
+    }
+
+    fn player(&mut self) -> &mut Player {
+        &mut self.player
+    }
+
+    /// Go `RemoveCollisionEntity`. Go removes from a copy of its slice header,
+    /// which shifts the following elements and leaves the last one duplicated
+    /// in the room; Rust removes exactly the element with that SCA index.
+    fn disable_collision(&mut self, id: usize) {
+        self.collision.retain(|entity| entity.index != id);
+    }
+
+    /// Go `ChangeCamera` with `ClampNewCameraId`.
+    fn change_camera(&mut self, camera: usize) {
+        self.camera_request = Some(camera.min(self.camera_count.saturating_sub(1)));
+    }
+}
+
+/// Go `LoadRDTFile` also reads the room's messages and floor sounds, then
+/// discards them. Rust reads them too and reports what it found.
+fn report_room_data(rdt: &RdtFile) {
+    match crate::fileio::msg::parse_room_messages(rdt) {
+        Ok(messages) => println!("Room messages: {}", messages.len()),
+        Err(error) => eprintln!("Room messages unreadable: {error}"),
+    }
+    match crate::fileio::flr::parse_floor_sounds(rdt) {
+        Ok(sounds) => println!("Floor sound areas: {}", sounds.len()),
+        Err(error) => eprintln!("Floor sounds unreadable: {error}"),
+    }
 }
 
 impl Gameplay {
     /// Reads the room's gameplay sections. A section that cannot be read is
-    /// logged and left empty, so the room still opens.
+    /// logged and left empty, so the room still opens. The scripts run later,
+    /// in `ScriptVm::load_room`.
     pub fn load(rdt: &RdtFile, position: [f32; 3], yaw_degrees: f32) -> Self {
         let collision = parse_sca(rdt).unwrap_or_else(|error| {
             eprintln!("Collision disabled: {error}");
@@ -65,32 +137,119 @@ impl Gameplay {
             eprintln!("Automatic camera switching disabled: {error}");
             Vec::new()
         });
-        let doors = parse_doors(rdt).unwrap_or_else(|error| {
-            eprintln!("Doors disabled: {error}");
-            Vec::new()
-        });
+        report_room_data(rdt);
+        let (init, room) = load_scripts(rdt);
+        let script = |result: Result<Script, String>| {
+            result.unwrap_or_else(|error| {
+                eprintln!("Room script disabled: {error}");
+                Script::default()
+            })
+        };
+        Self {
+            player: Player::new(position, yaw_degrees),
+            collision,
+            switches: CameraSwitches::new(switches, rdt.cameras.len()),
+            aot: AotManager::default(),
+            init_script: Rc::new(script(init)),
+            room_script: Rc::new(script(room)),
+            camera_count: rdt.cameras.len(),
+            camera_request: None,
+            last_event: None,
+            player_number: rdt.identity.map_or(0, |identity| identity.player),
+            object_models: parse_room_object_models(rdt),
+            sprite_sheets: parse_room_esp(rdt).unwrap_or_else(|error| {
+                eprintln!("Room sprites disabled: {error}");
+                Vec::new()
+            }),
+            emd_dir: find_emd_dir(rdt.path()),
+        }
+    }
+
+    /// Runs the init script and prepares the room script (Go
+    /// `initScriptOnRoomLoad`), then logs what the scripts placed.
+    fn start_scripts(&mut self, vm: &mut ScriptVm) {
+        let (init, room) = (Rc::clone(&self.init_script), Rc::clone(&self.room_script));
+        vm.load_room(&init, &room, self);
+        self.aot.remove_picked_items(|index| vm.item_picked(index));
         println!(
-            "Gameplay: {} collision shapes, {} camera-switch regions, {} doors",
-            collision.len(),
-            switches.len(),
-            doors.len()
+            "Gameplay: {} collision shapes, {} camera-switch regions, {} doors, {} items, {} triggers, {} sprites, {} enemies, {} objects",
+            self.collision.len(),
+            self.switches.region_count(),
+            self.aot.doors.len(),
+            self.aot.items.len(),
+            self.aot.triggers.len(),
+            self.aot.sprites.len(),
+            self.aot.enemies.len(),
+            self.aot.objects.len()
         );
-        for door in &doors {
+        for door in &self.aot.doors {
             println!(
                 "  door AOT {}: -> {} camera {}, position {:?}, direction {}",
                 door.aot,
-                door.room_filename(rdt.identity.map_or(0, |identity| identity.player)),
+                door.room_filename(self.player_number),
                 door.camera,
                 door.next_position,
                 door.next_dir
             );
         }
-        Self {
-            player: Player::new(position, yaw_degrees),
-            collision,
-            switches: CameraSwitches::new(switches, rdt.cameras.len()),
-            doors,
+    }
+
+    /// One frame of room script plus Go `handleEventTrigger`. Go starts the
+    /// event on every frame the player stands in it, restarting its thread
+    /// each time; Rust starts it once when the player enters the area.
+    fn run_scripts(&mut self, vm: &mut ScriptVm, elapsed_seconds: f64) {
+        let [x, _, z] = self.player.position;
+        let event = self
+            .aot
+            .trigger_at(x, z)
+            .filter(|trigger| trigger.header.id == AOT_EVENT)
+            .map(|trigger| (trigger.header.aot, trigger.data));
+        if let Some((slot, data)) = event {
+            if self.last_event != Some(slot) {
+                vm.exec_event(&self.room_script, data[0], data[3]);
+            }
         }
+        self.last_event = event.map(|(slot, _)| slot);
+        let room = Rc::clone(&self.room_script);
+        vm.update(&room, elapsed_seconds, self);
+        self.aot.remove_picked_items(|index| vm.item_picked(index));
+    }
+
+    /// Same probes as doors: the player's centre and `DOOR_REACH` ahead.
+    fn item_at_player(&self) -> Option<&ItemAot> {
+        self.aot
+            .item_at(&[self.player.position, self.player.point_ahead(DOOR_REACH)])
+    }
+
+    /// Takes the item the player stands at or faces. Go has no pickup: Rust
+    /// adds it to the inventory, records its `ItemPickedIndex` so it does not
+    /// come back, and hides its model. Returns false when there is no item
+    /// or the inventory is full.
+    fn pick_up_item(&mut self, vm: &mut ScriptVm, inventory: &mut Inventory) -> bool {
+        let Some(item) = self.item_at_player().cloned() else {
+            return false;
+        };
+        let Some(slot) = inventory.add(item.item_id, item.amount) else {
+            println!(
+                "Inventory full: item {} (amount {}) stays in the room",
+                item.item_id, item.amount
+            );
+            return true;
+        };
+        vm.mark_item_picked(item.picked_index);
+        self.aot.remove_picked_items(|index| vm.item_picked(index));
+        println!(
+            "Picked up item {} ×{} (AOT {}, picked flag {}) into inventory slot {slot}",
+            item.item_id, item.amount, item.header.aot, item.picked_index
+        );
+        let carried: Vec<String> = inventory
+            .slots()
+            .iter()
+            .filter(|slot| slot.id != 0)
+            .map(|slot| format!("{}×{}", slot.id, slot.amount))
+            .collect();
+        println!("Inventory: {}", carried.join(", "));
+        true
     }
 
     /// Go `GetDoorNearPlayer`, extended with a point in front of the player.
@@ -99,11 +258,82 @@ impl Gameplay {
     /// to ROOM1000, so the centre alone can never reach it. Checking
     /// `DOOR_REACH` units ahead too, the player opens a door by facing it.
     fn door_at_player(&self) -> Option<&Door> {
-        let points = [self.player.position, self.player.point_ahead(DOOR_REACH)];
-        points
-            .iter()
-            .find_map(|&[x, _, z]| self.doors.iter().find(|door| door.contains(x, z)))
+        self.aot
+            .door_at(&[self.player.position, self.player.point_ahead(DOOR_REACH)])
     }
+}
+
+/// `data/Pl0/emd0` for `data/Pl0/Rdt/ROOMxxxx.RDT`. The GOG install uses
+/// `emd0`; Go's paths spell it `EMD0` / `Emd0`, so those are tried too.
+fn find_emd_dir(rdt_path: &Path) -> Option<PathBuf> {
+    let player_dir = rdt_path.parent()?.parent()?;
+    ["emd0", "EMD0", "Emd0"]
+        .iter()
+        .map(|name| player_dir.join(name))
+        .find(|path| path.is_dir())
+}
+
+/// One enemy kind loaded for the room: GPU mesh plus skeleton and animations.
+struct EnemyModel {
+    renderer: ModelRenderer,
+    model: PldModel,
+    /// EDD table the enemy stands in (`standing_pose`).
+    pose: Option<usize>,
+}
+
+/// Animation state of one placed enemy (by `SCE_EM_SET` slot).
+struct EnemyInstance {
+    kind: u8,
+    animation: Animation,
+    bones: Vec<Mat4>,
+}
+
+/// Loads `EM0xx.EMD` for `kind` (the `SCE_EM_SET` `Id` byte). Errors are
+/// logged once by the caller storing `None`.
+fn load_enemy_model(
+    emd_dir: Option<&Path>,
+    kind: u8,
+    view_projection: Mat4,
+    light: ModelLight,
+) -> Option<EnemyModel> {
+    let name = emd_filename(kind);
+    let Some(dir) = emd_dir else {
+        eprintln!("Enemy {name}: no emd0 folder next to the RDT folder");
+        return None;
+    };
+    let model = match load_emd(&dir.join(&name)) {
+        Ok(model) => model,
+        Err(error) => {
+            eprintln!("Enemy {name}: {error}");
+            return None;
+        }
+    };
+    let mut renderer = match ModelRenderer::from_mesh(
+        &model.vertices,
+        &model.components,
+        &model.texture,
+        &format!("enemy {name} TIM"),
+    ) {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            eprintln!("Enemy {name}: {error}");
+            return None;
+        }
+    };
+    renderer.set_view_projection(view_projection);
+    renderer.set_light(light);
+    let pose = standing_pose(&model.animations, &model.frames);
+    println!(
+        "Enemy model {name}: {} bones, {} vertices, {} animations, standing pose {pose:?}",
+        model.skeleton.relative_positions.len(),
+        model.vertices.len(),
+        model.animations.len()
+    );
+    Some(EnemyModel {
+        renderer,
+        model,
+        pose,
+    })
 }
 
 /// Animated model state owned by the event loop.
@@ -118,6 +348,32 @@ struct ModelScene {
     pose: Option<usize>,
     bones: Vec<Mat4>,
     gameplay: Option<Gameplay>,
+    /// Script flags and variables persist across rooms (Go `ScriptDef`).
+    vm: ScriptVm,
+    inventory: Inventory,
+    /// GPU meshes of the room's object models, by object index; created on
+    /// first use and dropped on a room change.
+    /// `None` marks an object whose mesh could not be built (logged once).
+    object_renderers: HashMap<u8, Option<ModelRenderer>>,
+    /// Active camera matrix and light, applied to the object meshes.
+    view_projection: Mat4,
+    light: ModelLight,
+    /// Active camera, kept to orient sprites created after a camera change.
+    camera: Option<RdtCamera>,
+    /// Room sprite renderer, created on first use and dropped on a room
+    /// change; `Some(None)` marks a room whose sprites could not be set up.
+    sprites: Option<Option<SpriteRenderer>>,
+    /// Enemy kinds loaded for the room, shared by every enemy of that kind;
+    /// `None` marks a kind that failed to load (logged once). Dropped on a
+    /// room change.
+    enemy_models: HashMap<u8, Option<EnemyModel>>,
+    enemy_instances: HashMap<u8, EnemyInstance>,
+    /// Active camera index, for the debug overlay's camera switches.
+    camera_index: usize,
+    /// Go's debug entities, toggled with F1; the renderer is created on the
+    /// first toggle, `Some(None)` if that failed.
+    debug_enabled: bool,
+    debug: Option<Option<DebugRenderer>>,
 }
 
 impl ModelScene {
@@ -141,17 +397,188 @@ impl ModelScene {
             .current_frame()
             .and_then(|index| model.frames.get(index));
         bone_transforms(&model.skeleton, frame, &mut self.bones);
+        self.upload_objects();
+        self.update_sprites(elapsed_seconds);
+        self.update_enemies(elapsed_seconds);
+        self.update_debug();
     }
 
-    /// Moves the player; returns the camera to switch to, if the player
-    /// entered an RVD region (Go `HandleCameraSwitch`).
+    /// F1: shows or hides Go's debug entities.
+    fn toggle_debug(&mut self) {
+        self.debug_enabled = !self.debug_enabled;
+        println!(
+            "Debug overlay {}: red collision, magenta slopes, green camera switches, blue doors, cyan items/triggers, yellow enemies",
+            if self.debug_enabled { "on" } else { "off" }
+        );
+    }
+
+    /// Rebuilds the overlay from the current room state (Go builds it at room
+    /// load and on camera changes; Rust follows script changes too).
+    fn update_debug(&mut self) {
+        if !self.debug_enabled {
+            return;
+        }
+        let Some(gameplay) = self.gameplay.as_ref() else {
+            return;
+        };
+        let renderer = self.debug.get_or_insert_with(|| {
+            DebugRenderer::new()
+                .map_err(|error| eprintln!("Debug overlay disabled: {error}"))
+                .ok()
+        });
+        let Some(renderer) = renderer.as_mut() else {
+            return;
+        };
+        let camera_switches = gameplay.switches.regions_for(self.camera_index);
+        let doors: Vec<_> = gameplay.aot.doors.iter().map(|door| door.corners).collect();
+        let triggers: Vec<_> = gameplay
+            .aot
+            .items
+            .iter()
+            .map(|item| item.corners)
+            .chain(gameplay.aot.triggers.iter().map(|trigger| trigger.corners))
+            .collect();
+        let enemies: Vec<_> = gameplay
+            .aot
+            .enemies
+            .iter()
+            .map(|enemy| enemy.position.map(f32::from))
+            .collect();
+        renderer.set_mesh(DebugMesh::build(&DebugScene {
+            collision: &gameplay.collision,
+            camera_switches: &camera_switches,
+            doors: &doors,
+            triggers: &triggers,
+            enemies: &enemies,
+        }));
+    }
+
+    /// Loads each enemy kind once and animates every enemy placed by
+    /// `SCE_EM_SET` in its standing pose. Enemies do not move or collide:
+    /// Go has no enemy movement, AI or collision either.
+    fn update_enemies(&mut self, elapsed_seconds: f64) {
+        let Some(gameplay) = self.gameplay.as_ref() else {
+            return;
+        };
+        let enemies = &gameplay.aot.enemies;
+        for enemy in enemies.iter().filter(|enemy| enemy.id != 0) {
+            if !self.enemy_models.contains_key(&enemy.id) {
+                let model = load_enemy_model(
+                    gameplay.emd_dir.as_deref(),
+                    enemy.id,
+                    self.view_projection,
+                    self.light,
+                );
+                self.enemy_models.insert(enemy.id, model);
+            }
+        }
+        self.enemy_instances.retain(|slot, instance| {
+            enemies
+                .iter()
+                .any(|enemy| enemy.aot == *slot && enemy.id == instance.kind)
+        });
+        for enemy in enemies {
+            let Some(Some(model)) = self.enemy_models.get(&enemy.id) else {
+                continue;
+            };
+            let instance = self
+                .enemy_instances
+                .entry(enemy.aot)
+                .or_insert_with(|| EnemyInstance {
+                    kind: enemy.id,
+                    animation: Animation::new(),
+                    bones: Vec::new(),
+                });
+            instance
+                .animation
+                .update(model.pose, false, &model.model.animations, elapsed_seconds);
+            let frame = instance
+                .animation
+                .current_frame()
+                .and_then(|index| model.model.frames.get(index));
+            bone_transforms(&model.model.skeleton, frame, &mut instance.bones);
+        }
+    }
+
+    /// Builds the room's sprite sheets once, then follows the script's sprite
+    /// list and advances the animations (Go `advanceSpriteFrame`).
+    fn update_sprites(&mut self, elapsed_seconds: f64) {
+        let Some(gameplay) = self.gameplay.as_ref() else {
+            return;
+        };
+        if self.sprites.is_none() {
+            let renderer = match SpriteRenderer::new(&gameplay.sprite_sheets) {
+                Ok(mut renderer) => {
+                    if let Some(camera) = self.camera.as_ref() {
+                        renderer.set_camera(camera, self.view_projection);
+                    }
+                    println!(
+                        "Room sprites: {} ESP sheets uploaded",
+                        renderer.sheet_count()
+                    );
+                    Some(renderer)
+                }
+                Err(error) => {
+                    eprintln!("Room sprites disabled: {error}");
+                    None
+                }
+            };
+            self.sprites = Some(renderer);
+        }
+        if let Some(Some(sprites)) = self.sprites.as_mut() {
+            sprites.set_sprites(&gameplay.aot.sprites);
+            sprites.update(elapsed_seconds);
+        }
+    }
+
+    /// Go `SetItemEntity`: builds the mesh of every placed object once.
+    /// Object index 255 is skipped as in Go; an index without a model is
+    /// logged once (Go would index out of range).
+    fn upload_objects(&mut self) {
+        let Some(gameplay) = self.gameplay.as_ref() else {
+            return;
+        };
+        for object in &gameplay.aot.objects {
+            let index = object.object_index;
+            if index == NO_MODEL || self.object_renderers.contains_key(&index) {
+                continue;
+            }
+            let Some(Some(model)) = gameplay.object_models.get(usize::from(index)) else {
+                eprintln!("Object {index}: the room has no model with that index");
+                self.object_renderers.insert(index, None);
+                continue;
+            };
+            match ModelRenderer::from_mesh(
+                &model.vertices,
+                &model.components,
+                &model.texture,
+                &format!("room object {index} TIM"),
+            ) {
+                Ok(mut renderer) => {
+                    renderer.set_view_projection(self.view_projection);
+                    renderer.set_light(self.light);
+                    self.object_renderers.insert(index, Some(renderer));
+                }
+                Err(error) => {
+                    eprintln!("Object {index}: {error}");
+                    self.object_renderers.insert(index, None);
+                }
+            }
+        }
+    }
+
+    /// Moves the player and runs the room script; returns the camera to
+    /// switch to: one asked for by the script (`CUT_CHG`), else the RVD
+    /// region the player entered (Go `HandleCameraSwitch`).
     fn step_player(&mut self, input: PlayerInput, seconds: f32, camera: usize) -> Option<usize> {
         let gameplay = self.gameplay.as_mut()?;
         gameplay.player.update(input, &gameplay.collision, seconds);
-        gameplay
+        let region = gameplay
             .switches
             .region(gameplay.player.position, camera)
-            .map(|region| usize::from(region.cam1))
+            .map(|region| usize::from(region.cam1));
+        gameplay.run_scripts(&mut self.vm, f64::from(seconds));
+        gameplay.camera_request.take().or(region)
     }
 
     /// Points the model and masks at a camera. Nothing changes on error.
@@ -175,6 +602,29 @@ impl ModelScene {
             eprintln!("Camera {camera_index}: masks disabled: {error}");
         }
         self.renderer.set_view_projection(view_projection);
+        let light = match crate::fileio::lit::camera_light(rdt, camera_index) {
+            Ok(light) => ModelLight::from_camera(&light),
+            Err(error) => {
+                eprintln!("Camera {camera_index}: lighting disabled: {error}");
+                ModelLight::FULL
+            }
+        };
+        self.renderer.set_light(light);
+        self.view_projection = view_projection;
+        self.light = light;
+        for object in self.object_renderers.values_mut().flatten() {
+            object.set_view_projection(view_projection);
+            object.set_light(light);
+        }
+        for enemy in self.enemy_models.values_mut().flatten() {
+            enemy.renderer.set_view_projection(view_projection);
+            enemy.renderer.set_light(light);
+        }
+        if let Some(Some(sprites)) = self.sprites.as_mut() {
+            sprites.set_camera(camera, view_projection);
+        }
+        self.camera = Some(*camera);
+        self.camera_index = camera_index;
         self.background = background;
         Ok(())
     }
@@ -185,7 +635,48 @@ impl ModelScene {
             gl::Clear(gl::DEPTH_BUFFER_BIT);
         }
         self.masks.render();
+        if let Some(gameplay) = self.gameplay.as_ref() {
+            for object in &gameplay.aot.objects {
+                let Some(Some(renderer)) = self.object_renderers.get(&object.object_index) else {
+                    continue;
+                };
+                let yaw_degrees = object
+                    .rotation_degrees
+                    .unwrap_or_else(|| script_direction_degrees(object.direction[1]));
+                renderer.render(
+                    &Placement {
+                        position: object.position.map(f32::from),
+                        yaw_degrees,
+                    },
+                    &[],
+                );
+            }
+        }
+        if let Some(gameplay) = self.gameplay.as_ref() {
+            for enemy in &gameplay.aot.enemies {
+                let (Some(Some(model)), Some(instance)) = (
+                    self.enemy_models.get(&enemy.id),
+                    self.enemy_instances.get(&enemy.aot),
+                ) else {
+                    continue;
+                };
+                model.renderer.render(
+                    &Placement {
+                        position: enemy.position.map(f32::from),
+                        // 12-bit direction; values past 4096 wrap.
+                        yaw_degrees: script_direction_degrees(enemy.dir_y as i16),
+                    },
+                    &instance.bones,
+                );
+            }
+        }
         self.renderer.render(&self.overlay.placement, &self.bones);
+        if let Some(Some(sprites)) = self.sprites.as_ref() {
+            sprites.render();
+        }
+        if let (true, Some(Some(debug))) = (self.debug_enabled, self.debug.as_ref()) {
+            debug.render(&self.view_projection);
+        }
     }
 }
 
@@ -196,7 +687,64 @@ pub struct RdtCameraSource {
     pub gameplay: Option<Gameplay>,
 }
 
+/// Menus (Etapa 18): where the menu pictures are and whether the program
+/// starts on the title menu (`--game`) or directly in the room (`--play`).
+pub struct UiConfig {
+    pub common_data: Option<PathBuf>,
+    pub start_in_menu: bool,
+}
+
 pub fn run(source: TextureSource) -> AppResult<()> {
+    run_with_ui(source, None)
+}
+
+/// Menu pictures, their state machine and the 2D renderer that shows them.
+struct MenuLayer {
+    resources: MenuResources,
+    flow: MenuFlow,
+    renderer: Renderer,
+}
+
+impl MenuLayer {
+    fn new(config: &UiConfig, drawable: (u32, u32)) -> Result<Self, String> {
+        let dir = config
+            .common_data
+            .as_deref()
+            .ok_or_else(|| "no Common/Data folder was found next to the RDT".to_owned())?;
+        let resources = MenuResources::load(dir)?;
+        let renderer = Renderer::from_rgba(
+            drawable.0,
+            drawable.1,
+            resources.screen.width() as u32,
+            resources.screen.height() as u32,
+            resources.screen.rgba().to_vec(),
+            "menu screen",
+        )?;
+        let state = if config.start_in_menu {
+            GameState::MainMenu
+        } else {
+            GameState::MainGame
+        };
+        println!("Menus loaded from {}", dir.display());
+        Ok(Self {
+            resources,
+            flow: MenuFlow::new(state),
+            renderer,
+        })
+    }
+
+    /// Redraws the menu picture when it changed and uploads it in place.
+    fn refresh(&mut self, inventory: &Inventory) {
+        let MenuResources { images, screen } = &mut self.resources;
+        if self.flow.draw(screen, images, inventory) {
+            if let Err(error) = self.renderer.update_texture(screen.rgba()) {
+                eprintln!("Could not update the menu screen: {error}");
+            }
+        }
+    }
+}
+
+pub fn run_with_ui(source: TextureSource, ui: Option<UiConfig>) -> AppResult<()> {
     let sdl = sdl2::init().map_err(|error| sdl_error("initialize SDL2", error))?;
     let video = sdl
         .video()
@@ -297,7 +845,24 @@ pub fn run(source: TextureSource) -> AppResult<()> {
             pose: None,
             bones: Vec::new(),
             gameplay,
+            vm: ScriptVm::new(),
+            inventory: Inventory::new(),
+            object_renderers: HashMap::new(),
+            view_projection: crate::math::identity(),
+            light: ModelLight::FULL,
+            camera: None,
+            sprites: None,
+            enemy_models: HashMap::new(),
+            enemy_instances: HashMap::new(),
+            camera_index: *camera_index,
+            // OBH2_DEBUG_OVERLAY=1 starts with the overlay on (no F1 on the
+            // Console Zero).
+            debug_enabled: std::env::var_os("OBH2_DEBUG_OVERLAY").is_some_and(|value| value == "1"),
+            debug: None,
         };
+        if let Some(gameplay) = scene.gameplay.as_mut() {
+            gameplay.start_scripts(&mut scene.vm);
+        }
         scene
             .set_camera(
                 session.rdt(),
@@ -323,6 +888,18 @@ pub fn run(source: TextureSource) -> AppResult<()> {
     let mut controllers: Vec<GameController> = Vec::new();
     let mut exit_hold_seconds = 0.0_f64;
     let mut action_was_down = false;
+    let mut menu_buttons_before = MenuButtons::default();
+    // Menus need the game scene (inventory) and the user's menu pictures.
+    let mut menus = match (ui.as_ref(), model_renderer.as_ref()) {
+        (Some(config), Some(_)) => match MenuLayer::new(config, window.drawable_size()) {
+            Ok(layer) => Some(layer),
+            Err(error) => {
+                eprintln!("Menus disabled: {error}");
+                None
+            }
+        },
+        _ => None,
+    };
 
     'main_loop: loop {
         for event in events.poll_iter() {
@@ -348,10 +925,19 @@ pub fn run(source: TextureSource) -> AppResult<()> {
                     controllers.retain(|controller| controller.instance_id() != which);
                 }
                 Event::KeyDown {
-                    keycode: Some(Keycode::PageUp),
+                    keycode: Some(Keycode::F1),
                     repeat: false,
                     ..
                 } => {
+                    if let Some(scene) = model_renderer.as_mut() {
+                        scene.toggle_debug();
+                    }
+                }
+                Event::KeyDown {
+                    keycode: Some(Keycode::PageUp),
+                    repeat: false,
+                    ..
+                } if in_game(&menus) => {
                     if let Some(active_camera) = active_camera.as_mut() {
                         switch_camera(
                             active_camera,
@@ -365,7 +951,7 @@ pub fn run(source: TextureSource) -> AppResult<()> {
                     keycode: Some(Keycode::PageDown),
                     repeat: false,
                     ..
-                } => {
+                } if in_game(&menus) => {
                     if let Some(active_camera) = active_camera.as_mut() {
                         switch_camera(
                             active_camera,
@@ -409,6 +995,9 @@ pub fn run(source: TextureSource) -> AppResult<()> {
                 } => {
                     let (drawable_width, drawable_height) = window.drawable_size();
                     renderer.resize(drawable_width, drawable_height);
+                    if let Some(menus) = menus.as_mut() {
+                        menus.renderer.resize(drawable_width, drawable_height);
+                    }
                     if let (Some(scene), Some((session, camera_index))) =
                         (model_renderer.as_mut(), active_camera.as_ref())
                     {
@@ -441,6 +1030,29 @@ pub fn run(source: TextureSource) -> AppResult<()> {
         if exit_hold_seconds >= 1.0 {
             break 'main_loop;
         }
+
+        // Menus (Go game-state machine). While a menu is open the room is
+        // paused: no movement, scripts or animation.
+        let menu_buttons = read_menu_buttons(&events, &controllers);
+        let menu_input = menu_buttons.pressed_since(menu_buttons_before);
+        menu_buttons_before = menu_buttons;
+        if let (Some(layer), Some(scene)) = (menus.as_mut(), model_renderer.as_ref()) {
+            let state_before = layer.flow.state();
+            if layer.flow.update(menu_input, elapsed_seconds) {
+                layer.refresh(&scene.inventory);
+            }
+            let state = layer.flow.state();
+            if state != state_before {
+                println!("Game state: {state_before:?} -> {state:?}");
+            }
+            if state != GameState::MainGame || state_before != GameState::MainGame {
+                // Leaving a menu this frame must not also pick up or open.
+                action_was_down = true;
+                layer.renderer.render();
+                window.gl_swap_window();
+                continue;
+            }
+        }
         // Large gaps (loading a camera) must not teleport the player.
         let step = elapsed_seconds.min(0.1) as f32;
         if let (Some(scene), Some(active)) = (model_renderer.as_mut(), active_camera.as_mut()) {
@@ -450,10 +1062,15 @@ pub fn run(source: TextureSource) -> AppResult<()> {
                 }
             }
             let action_pressed = input.action && !action_was_down;
+            // An item in reach is taken before a door is opened.
+            let took_item = action_pressed
+                && scene.gameplay.as_mut().is_some_and(|gameplay| {
+                    gameplay.pick_up_item(&mut scene.vm, &mut scene.inventory)
+                });
             let door = scene
                 .gameplay
                 .as_ref()
-                .filter(|_| action_pressed)
+                .filter(|_| action_pressed && !took_item)
                 .and_then(Gameplay::door_at_player)
                 .cloned();
             if let Some(door) = door {
@@ -470,10 +1087,66 @@ pub fn run(source: TextureSource) -> AppResult<()> {
         window.gl_swap_window();
     }
 
+    drop(menus);
     drop(model_renderer);
     drop(renderer);
     drop(gl_context);
     Ok(())
+}
+
+fn in_game(menus: &Option<MenuLayer>) -> bool {
+    match menus {
+        Some(layer) => layer.flow.state() == GameState::MainGame,
+        None => true,
+    }
+}
+
+/// Held menu buttons (Go `client/inputhandler.go`): arrows, Enter (action),
+/// Tab (inventory). Space / Left Ctrl also confirm, as in the room. On a
+/// controller: D-pad, A (confirm), Start (inventory, unless Select is held for
+/// the exit combination) and B (leave the inventory).
+#[derive(Clone, Copy, Default)]
+struct MenuButtons(MenuInput);
+
+impl MenuButtons {
+    fn pressed_since(self, before: MenuButtons) -> MenuInput {
+        let (now, was) = (self.0, before.0);
+        MenuInput {
+            up: now.up && !was.up,
+            down: now.down && !was.down,
+            left: now.left && !was.left,
+            right: now.right && !was.right,
+            action: now.action && !was.action,
+            inventory: now.inventory && !was.inventory,
+            back: now.back && !was.back,
+        }
+    }
+}
+
+fn read_menu_buttons(events: &sdl2::EventPump, controllers: &[GameController]) -> MenuButtons {
+    let keys = events.keyboard_state();
+    let mut held = MenuInput {
+        up: keys.is_scancode_pressed(Scancode::Up),
+        down: keys.is_scancode_pressed(Scancode::Down),
+        left: keys.is_scancode_pressed(Scancode::Left),
+        right: keys.is_scancode_pressed(Scancode::Right),
+        action: keys.is_scancode_pressed(Scancode::Return)
+            || keys.is_scancode_pressed(Scancode::Space)
+            || keys.is_scancode_pressed(Scancode::LCtrl),
+        inventory: keys.is_scancode_pressed(Scancode::Tab),
+        back: keys.is_scancode_pressed(Scancode::Backspace)
+            && !keys.is_scancode_pressed(Scancode::Return),
+    };
+    for pad in controllers {
+        held.up |= pad.button(Button::DPadUp);
+        held.down |= pad.button(Button::DPadDown);
+        held.left |= pad.button(Button::DPadLeft);
+        held.right |= pad.button(Button::DPadRight);
+        held.action |= pad.button(Button::A);
+        held.inventory |= pad.button(Button::Start) && !pad.button(Button::Back);
+        held.back |= pad.button(Button::B);
+    }
+    MenuButtons(held)
 }
 
 fn playing(scene: &Option<ModelScene>) -> bool {
@@ -737,9 +1410,14 @@ fn change_room(
     let archive_path = active_camera.0.archive_path().to_path_buf();
     let camera_index = usize::from(door.camera);
     if door.key_id != 0 {
+        // Go never checks door keys. The meaning of KeyId/KeyType (lock flag
+        // vs. key item) is not established in the Go reference, so the door
+        // still opens; the log shows whether a matching item is carried.
         println!(
-            "Door AOT {} needs key {}; the inventory is not migrated, so it opens anyway",
-            door.aot, door.key_id
+            "Door AOT {} has key id {} (carried: {}); keys are not checked, as in Go",
+            door.aot,
+            door.key_id,
+            scene.inventory.contains(u16::from(door.key_id))
         );
     }
 
@@ -776,8 +1454,13 @@ fn change_room(
     });
 
     match result {
-        Ok((session, selection, gameplay)) => {
+        Ok((session, selection, mut gameplay)) => {
             report_camera(&session, &selection).ok();
+            gameplay.start_scripts(&mut scene.vm);
+            scene.object_renderers.clear();
+            scene.sprites = None;
+            scene.enemy_models.clear();
+            scene.enemy_instances.clear();
             println!(
                 "Entered {} through door AOT {}: position {:?}, yaw {:.1}°",
                 path.display(),

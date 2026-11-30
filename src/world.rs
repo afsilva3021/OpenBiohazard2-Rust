@@ -186,6 +186,10 @@ pub struct CameraSwitches {
 }
 
 impl CameraSwitches {
+    pub fn region_count(&self) -> usize {
+        self.switches.len()
+    }
+
     pub fn new(switches: Vec<CameraSwitch>, camera_count: usize) -> Self {
         let mut transitions = Vec::with_capacity(camera_count);
         for camera in 0..camera_count {
@@ -212,6 +216,23 @@ impl CameraSwitches {
             switches,
             transitions,
         }
+    }
+
+    /// XZ corners of the switches checked from `camera` (Go
+    /// `NewCameraSwitchDebugVertexBuffer`).
+    pub fn regions_for(&self, camera: usize) -> Vec<[[f32; 2]; 4]> {
+        self.transitions
+            .get(camera)
+            .map_or_else(Vec::new, |indices| {
+                indices
+                    .iter()
+                    .map(|&index| {
+                        self.switches[index]
+                            .corners
+                            .map(|[x, z]| [f32::from(x), f32::from(z)])
+                    })
+                    .collect()
+            })
     }
 
     /// Go `GetCameraSwitchNewRegion`: the switch the player is standing in.
@@ -320,7 +341,7 @@ fn slice<'a>(
 }
 
 /// Go `game.Player`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Player {
     pub position: [f32; 3],
     /// Degrees around +Y, as in Go.

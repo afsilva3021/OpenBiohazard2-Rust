@@ -103,6 +103,37 @@ impl Texture {
         self.id
     }
 
+    /// Replaces the pixels of a texture of the same size in place
+    /// (`glTexSubImage2D`), without allocating a new GL texture.
+    pub fn update_rgba(&self, pixels: &[u8]) -> Result<(), String> {
+        let expected = pixel_count(self.width, self.height)?.saturating_mul(4);
+        if pixels.len() != expected {
+            return Err(format!(
+                "texture update has {} bytes; expected {expected}",
+                pixels.len()
+            ));
+        }
+        unsafe {
+            gl::BindTexture(gl::TEXTURE_2D, self.id);
+            gl::PixelStorei(gl::UNPACK_ALIGNMENT, 4);
+            gl::TexSubImage2D(
+                gl::TEXTURE_2D,
+                0,
+                0,
+                0,
+                self.width as gl::types::GLsizei,
+                self.height as gl::types::GLsizei,
+                gl::RGBA,
+                gl::UNSIGNED_BYTE,
+                pixels.as_ptr().cast(),
+            );
+        }
+        match unsafe { gl::GetError() } {
+            gl::NO_ERROR => Ok(()),
+            error => Err(format!("glTexSubImage2D failed (error 0x{error:04x})")),
+        }
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }
