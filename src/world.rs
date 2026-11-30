@@ -39,6 +39,13 @@ pub fn pose_plays_reversed(pose: Option<usize>) -> bool {
     pose == Some(POSE_WALK)
 }
 
+/// Converts a script direction (12-bit, 4096 = full turn) to the player's
+/// Y rotation in degrees. Go ignores `NextDir`; the sign was checked on the
+/// stage-1 doors: with it the player faces away from the door they came out of.
+pub fn script_direction_degrees(direction: i16) -> f32 {
+    (f32::from(direction) * 360.0 / 4096.0).rem_euclid(360.0)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollisionEntity {
     pub index: usize,
@@ -328,6 +335,8 @@ pub struct PlayerInput {
     pub backward: bool,
     pub left: bool,
     pub right: bool,
+    /// Action button (open doors).
+    pub action: bool,
 }
 
 impl Player {
@@ -364,6 +373,11 @@ impl Player {
                 entities,
             );
         }
+    }
+
+    /// Point `distance` units in front of the player (Go's movement vector).
+    pub fn point_ahead(&self, distance: f32) -> [f32; 3] {
+        self.predict(distance)
     }
 
     fn predict(&self, distance: f32) -> [f32; 3] {
@@ -423,8 +437,8 @@ fn slope_position(flat: [f32; 3], ramp: &CollisionEntity) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_collision, point_in_quad, slope_position, CameraSwitch, CameraSwitches,
-        CollisionEntity, Player, PlayerInput, POSE_WALK,
+        check_collision, point_in_quad, script_direction_degrees, slope_position, CameraSwitch,
+        CameraSwitches, CollisionEntity, Player, PlayerInput, POSE_WALK,
     };
 
     fn wall(x: i32, z: i32, width: i32, density: i32, shape: u16) -> CollisionEntity {
@@ -497,6 +511,14 @@ mod tests {
         );
         assert_eq!(player.position, [0.0, 0.0, 50.0]);
         assert_eq!(player.pose, None);
+    }
+
+    #[test]
+    fn script_direction_maps_a_full_turn_to_360_degrees() {
+        assert_eq!(script_direction_degrees(0), 0.0);
+        assert_eq!(script_direction_degrees(1024), 90.0);
+        assert_eq!(script_direction_degrees(-1024), 270.0);
+        assert_eq!(script_direction_degrees(4096), 0.0);
     }
 
     #[test]

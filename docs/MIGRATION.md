@@ -277,3 +277,29 @@ These stages turn the static overlay into a playable room. The Go tree was again
 | `cargo test` | Passed: 45 tests, including TIM palette bands, LSB bitfields, a full synthetic PLD (EDD/EMR/MD1/TIM, page UV offset), animation timing, bone hierarchy rotation, PRI alpha composition and depth ordering, collision shapes, tank movement, ramps and RVD transition rules |
 | GLES runtime smoke test | Passed under Xvfb with Mesa llvmpipe, using **synthetic** files only (a two-box textured figure, a one-camera room with one mask tile and one wall): shaders compile and link, the textured model animates while walking, and the mask tile hides the part of the model behind it |
 | Real game data on the Pi | **Not run here** (no game files or Pi in this environment). Needs: `--inspect-pld data/Pl0/PLD/PL00.PLD`, then `--play data/Pl0/Rdt/ROOM1000.RDT 0 data/Pl0/PLD/PL00.PLD` with `SDL_VIDEODRIVER=kmsdrm` |
+
+## Etapa 12 — doors and room transitions
+
+| Go source | Rust | Behavior |
+| --- | --- | --- |
+| `fileio/rdt_scd.go` | `fileio/scd.rs` (`instruction_size`, `parse_script_doors`) | Init script at RDT offset index 16; u16 function table whose size is the first offset; Go's opcode size table |
+| `script/scriptaot.go`, `fileio.ScriptInstrDoorAotSet(4p)` | `scd::door_aot_set`, `scd::door_aot_set_4p` | Opcodes 0x3B (32 bytes, rectangle) and 0x68 (40 bytes, four corners); AOT type must be 1 (door) |
+| `world/aot.go`, `world/collision.go` `isPointInRectangle` | `scd::Door::contains`, `Gameplay::door_at_player` | Strictly inside the quad, either winding; first matching door |
+| `game/gamemain.go` `HandleRoomSwitch`, `game/roomscript.go` `GetRoomFilename` | `app::change_room`, `Door::room_filename` | Stage = script stage + 1; `ROOM%01d%02X%01d.RDT` next to the current RDT; camera and position from the door |
+
+### Intentional differences from Go
+
+- **No script VM yet.** Go runs the init script through its VM. Rust scans every init-script function linearly and collects door instructions without evaluating conditions; a later instruction for the same AOT slot replaces the earlier one.
+- **Door reach.** Go tests only the player's position. Most door areas overlap a wall, and in ROOM1010 the wall in front of the door back to ROOM1000 starts 21 units before the door area, so the position alone never reaches it. Rust also tests the point 300 units in front of the player: on the local data, doors reachable from free floor rise from 181/245 to 211/245.
+- **Action button.** Go switches rooms as soon as the player stands in a door area. Rust waits for the action button (Space / Left Ctrl / controller A), as in the original game, so walking past a door does not change rooms.
+- **Exit direction.** Go keeps the player's rotation. Rust applies `NextDir` as `NextDir × 360 / 4096` degrees. On the stage-1 doors (ROOM1000 ↔ 1010 ↔ 1020) this makes the player face away from the door they came out of.
+- **Keys are not checked.** A door with a key id logs it and opens; the inventory is not migrated.
+- **Unknown opcodes** stop the scan of that function with a warning instead of reading garbage.
+
+### Validation
+
+| Check | Result |
+| --- | --- |
+| `cargo test` | Passed: 51 tests, including synthetic SCD scripts (multiple functions, skipped instructions, AOT slot replacement, broken tables) and the door area test |
+| Real data scan (local `data/Pl0/Rdt`) | 125 rooms, 245 doors: every destination RDT exists and every destination camera has a roomcut slot |
+| Windows runtime | ROOM1000 loads with 1 door to ROOM1010 camera 0 at (-15332, 0, -11799) |
