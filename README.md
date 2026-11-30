@@ -99,10 +99,11 @@ What runs in this mode:
 - **Lighting:** each camera's RDT LIT record lights the model per vertex: ambient colour plus three point lights (Lambert, linear falloff), with PlayStation modulation where 128 leaves the texture unchanged. The light changes with every camera switch.
 - **Room objects and items:** object models from the RDT (offset 10) are drawn where `OBJ_MODEL_SET` places them, lit like the player. The action button takes an item in reach into the inventory (Go's starting hand gun, knife and lighter, 11 slots); the item and its model then stay gone, also after leaving and re-entering the room. The console prints the inventory.
 - **Sprites:** effect sprites (fire, smoke, sparks) from the room's ESP sheets (RDT offsets 18–20) are drawn where `SCE_ESPR_ON` places them, as 2048-unit billboards facing the camera, one frame every 0.5 s as in Go. Transparent pixels write no depth, so camera masks hide sprites behind scenery. Common effects from `CORE00.ESP` (ids 0–7) are not drawn yet.
+- **Enemies:** every enemy placed by `SCE_EM_SET` is drawn from its `emd0/EM0xx.EMD` model and `EM0xx.TIM` texture, lit like the player, standing in place in the animation whose frames move the root least. Each enemy kind is loaded once per room and shared by every enemy of that kind. Enemies do not move, attack or block the player (Go has no enemy AI or collision either).
 - **Doors:** set by the room scripts. Standing in a door's area (or facing it from up to 300 units) and pressing the action button loads the destination room and camera and places the player at the door's exit position, facing away from it.
 - **Start position:** Go's debug locations (`game/debug.go`) for ROOM1000, 1010, 1020, 1180, 1190, 11A0 and 11B0 with Go's 180° start rotation. Other rooms cannot be the starting room, but every room is reachable through doors.
 
-Not migrated yet: the inventory menu and item names, enemies (models are recorded but not drawn), common `CORE00.ESP` sprites, menus, locked doors and keys, door-opening animations, script cutscene commands (player motion, messages, sound) and sound.
+Not migrated yet: the inventory menu and item names, enemy AI, combat and enemy collision, common `CORE00.ESP` sprites, menus, locked doors and keys, door-opening animations, script cutscene commands (player motion, messages, sound) and sound.
 
 ### Console Zero cartridge
 

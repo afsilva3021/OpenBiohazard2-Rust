@@ -483,8 +483,11 @@ impl ScriptSprite {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnemySet {
     pub aot: u8,
+    /// Enemy kind: the model file is `EM0xx.EMD` with this value. On the
+    /// local data every enemy resolves to an existing file this way.
     pub id: u8,
-    /// Go loads `EM%03X.EMD` from this value.
+    /// Go loads `EM%03X.EMD` from this value; on the local data that names
+    /// files that do not exist (e.g. 0x46, 0xC2 in ROOM1000).
     pub kind: u8,
     pub status: u8,
     pub floor: u8,

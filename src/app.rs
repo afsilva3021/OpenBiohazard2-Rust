@@ -1,4 +1,11 @@
-use std::{collections::HashMap, error::Error, ffi::CStr, io, path::PathBuf, rc::Rc};
+use std::{
+    collections::HashMap,
+    error::Error,
+    ffi::CStr,
+    io,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use sdl2::{
     controller::{Axis, Button, GameController},
@@ -8,6 +15,7 @@ use sdl2::{
 };
 
 use crate::animation::{bone_transforms, Animation};
+use crate::fileio::emd::{emd_filename, load_emd, standing_pose};
 use crate::fileio::esp::{parse_room_esp, EspAnimation};
 use crate::fileio::rdt::{RdtCamera, RdtCameraImage, RdtCameraSession, RdtFile};
 use crate::fileio::room_items::{parse_room_object_models, RoomObjectModel};
@@ -73,6 +81,8 @@ pub struct Gameplay {
     object_models: Vec<Option<RoomObjectModel>>,
     /// ESP sprite sheets (RDT offsets 18–20) for `SCE_ESPR_ON` sprites.
     sprite_sheets: Vec<EspAnimation>,
+    /// `emd0` folder next to the RDT folder (enemy `EM0xx.EMD` / `.TIM`).
+    emd_dir: Option<PathBuf>,
 }
 
 impl ScriptHost for Gameplay {
@@ -133,6 +143,7 @@ impl Gameplay {
                 eprintln!("Room sprites disabled: {error}");
                 Vec::new()
             }),
+            emd_dir: find_emd_dir(rdt.path()),
         }
     }
 
@@ -234,6 +245,79 @@ impl Gameplay {
     }
 }
 
+/// `data/Pl0/emd0` for `data/Pl0/Rdt/ROOMxxxx.RDT`. The GOG install uses
+/// `emd0`; Go's paths spell it `EMD0` / `Emd0`, so those are tried too.
+fn find_emd_dir(rdt_path: &Path) -> Option<PathBuf> {
+    let player_dir = rdt_path.parent()?.parent()?;
+    ["emd0", "EMD0", "Emd0"]
+        .iter()
+        .map(|name| player_dir.join(name))
+        .find(|path| path.is_dir())
+}
+
+/// One enemy kind loaded for the room: GPU mesh plus skeleton and animations.
+struct EnemyModel {
+    renderer: ModelRenderer,
+    model: PldModel,
+    /// EDD table the enemy stands in (`standing_pose`).
+    pose: Option<usize>,
+}
+
+/// Animation state of one placed enemy (by `SCE_EM_SET` slot).
+struct EnemyInstance {
+    kind: u8,
+    animation: Animation,
+    bones: Vec<Mat4>,
+}
+
+/// Loads `EM0xx.EMD` for `kind` (the `SCE_EM_SET` `Id` byte). Errors are
+/// logged once by the caller storing `None`.
+fn load_enemy_model(
+    emd_dir: Option<&Path>,
+    kind: u8,
+    view_projection: Mat4,
+    light: ModelLight,
+) -> Option<EnemyModel> {
+    let name = emd_filename(kind);
+    let Some(dir) = emd_dir else {
+        eprintln!("Enemy {name}: no emd0 folder next to the RDT folder");
+        return None;
+    };
+    let model = match load_emd(&dir.join(&name)) {
+        Ok(model) => model,
+        Err(error) => {
+            eprintln!("Enemy {name}: {error}");
+            return None;
+        }
+    };
+    let mut renderer = match ModelRenderer::from_mesh(
+        &model.vertices,
+        &model.components,
+        &model.texture,
+        &format!("enemy {name} TIM"),
+    ) {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            eprintln!("Enemy {name}: {error}");
+            return None;
+        }
+    };
+    renderer.set_view_projection(view_projection);
+    renderer.set_light(light);
+    let pose = standing_pose(&model.animations, &model.frames);
+    println!(
+        "Enemy model {name}: {} bones, {} vertices, {} animations, standing pose {pose:?}",
+        model.skeleton.relative_positions.len(),
+        model.vertices.len(),
+        model.animations.len()
+    );
+    Some(EnemyModel {
+        renderer,
+        model,
+        pose,
+    })
+}
+
 /// Animated model state owned by the event loop.
 struct ModelScene {
     overlay: ModelOverlay,
@@ -261,6 +345,11 @@ struct ModelScene {
     /// Room sprite renderer, created on first use and dropped on a room
     /// change; `Some(None)` marks a room whose sprites could not be set up.
     sprites: Option<Option<SpriteRenderer>>,
+    /// Enemy kinds loaded for the room, shared by every enemy of that kind;
+    /// `None` marks a kind that failed to load (logged once). Dropped on a
+    /// room change.
+    enemy_models: HashMap<u8, Option<EnemyModel>>,
+    enemy_instances: HashMap<u8, EnemyInstance>,
 }
 
 impl ModelScene {
@@ -286,6 +375,54 @@ impl ModelScene {
         bone_transforms(&model.skeleton, frame, &mut self.bones);
         self.upload_objects();
         self.update_sprites(elapsed_seconds);
+        self.update_enemies(elapsed_seconds);
+    }
+
+    /// Loads each enemy kind once and animates every enemy placed by
+    /// `SCE_EM_SET` in its standing pose. Enemies do not move or collide:
+    /// Go has no enemy movement, AI or collision either.
+    fn update_enemies(&mut self, elapsed_seconds: f64) {
+        let Some(gameplay) = self.gameplay.as_ref() else {
+            return;
+        };
+        let enemies = &gameplay.aot.enemies;
+        for enemy in enemies.iter().filter(|enemy| enemy.id != 0) {
+            if !self.enemy_models.contains_key(&enemy.id) {
+                let model = load_enemy_model(
+                    gameplay.emd_dir.as_deref(),
+                    enemy.id,
+                    self.view_projection,
+                    self.light,
+                );
+                self.enemy_models.insert(enemy.id, model);
+            }
+        }
+        self.enemy_instances.retain(|slot, instance| {
+            enemies
+                .iter()
+                .any(|enemy| enemy.aot == *slot && enemy.id == instance.kind)
+        });
+        for enemy in enemies {
+            let Some(Some(model)) = self.enemy_models.get(&enemy.id) else {
+                continue;
+            };
+            let instance = self
+                .enemy_instances
+                .entry(enemy.aot)
+                .or_insert_with(|| EnemyInstance {
+                    kind: enemy.id,
+                    animation: Animation::new(),
+                    bones: Vec::new(),
+                });
+            instance
+                .animation
+                .update(model.pose, false, &model.model.animations, elapsed_seconds);
+            let frame = instance
+                .animation
+                .current_frame()
+                .and_then(|index| model.model.frames.get(index));
+            bone_transforms(&model.model.skeleton, frame, &mut instance.bones);
+        }
     }
 
     /// Builds the room's sprite sheets once, then follows the script's sprite
@@ -404,6 +541,10 @@ impl ModelScene {
             object.set_view_projection(view_projection);
             object.set_light(light);
         }
+        for enemy in self.enemy_models.values_mut().flatten() {
+            enemy.renderer.set_view_projection(view_projection);
+            enemy.renderer.set_light(light);
+        }
         if let Some(Some(sprites)) = self.sprites.as_mut() {
             sprites.set_camera(camera, view_projection);
         }
@@ -432,6 +573,24 @@ impl ModelScene {
                         yaw_degrees,
                     },
                     &[],
+                );
+            }
+        }
+        if let Some(gameplay) = self.gameplay.as_ref() {
+            for enemy in &gameplay.aot.enemies {
+                let (Some(Some(model)), Some(instance)) = (
+                    self.enemy_models.get(&enemy.id),
+                    self.enemy_instances.get(&enemy.aot),
+                ) else {
+                    continue;
+                };
+                model.renderer.render(
+                    &Placement {
+                        position: enemy.position.map(f32::from),
+                        // 12-bit direction; values past 4096 wrap.
+                        yaw_degrees: script_direction_degrees(enemy.dir_y as i16),
+                    },
+                    &instance.bones,
                 );
             }
         }
@@ -557,6 +716,8 @@ pub fn run(source: TextureSource) -> AppResult<()> {
             light: ModelLight::FULL,
             camera: None,
             sprites: None,
+            enemy_models: HashMap::new(),
+            enemy_instances: HashMap::new(),
         };
         if let Some(gameplay) = scene.gameplay.as_mut() {
             gameplay.start_scripts(&mut scene.vm);
@@ -1054,6 +1215,8 @@ fn change_room(
             gameplay.start_scripts(&mut scene.vm);
             scene.object_renderers.clear();
             scene.sprites = None;
+            scene.enemy_models.clear();
+            scene.enemy_instances.clear();
             println!(
                 "Entered {} through door AOT {}: position {:?}, yaw {:.1}°",
                 path.display(),

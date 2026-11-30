@@ -424,3 +424,31 @@ Opcodes with an effect: `EVT_END`, `EVT_EXEC`, `IF_START`, `ELSE_START`, `END_IF
 | Real data scan (local `data/Pl0/Rdt`, 125 rooms) | 103 rooms have an ESP section, all parse with their TIMs (no errors). After the init script and 120 room-script frames, 28 `SCE_ESPR_ON` sprites: 19 resolve to a room sheet with drawable frames; the other 9 use ids 0, 3, 4 and 5, the `CORE00.ESP` slots |
 | `CORE00.ESP` | Parses with Go's layout: 8 slots, ids 3, 5, 0, 1, 2, 6, 7, 4 |
 | Windows runtime | ROOM1000 uploads 5 ESP sheets without shader errors; the room script places sprites 13 and 14 near (19005, 0, 1700) and (23473, 0, 2857) and core sprite 4, which is logged as not drawn |
+
+## Etapa 17 — enemies
+
+| Go source | Rust | Behavior |
+| --- | --- | --- |
+| `fileio/emd.go` (`LoadEMDStream`) | `fileio/emd.rs` (`parse_emd`, `load_emd`) | 8-byte header and an 8-offset directory (unknown, EDD/EMR ×3, MD1); EDD, EMR and MD1 parsed with the PLD readers; texture from the separate `EM0xx.TIM` |
+| `script/script.go` `ScriptSceEmSet`, `resource/paths.go` `ENEMY_FILE` | `emd::emd_filename`, `app::load_enemy_model`, `app::find_emd_dir` | `EM%03X.EMD` in the `emd0` folder next to the RDT folder (`emd0`, `EMD0` or `Emd0`) |
+| `render/enemyentity.go` (`SetEnemyData`, `GetModelMatrix`) | `ModelScene::update_enemies`, `ModelScene::render` | Position X/Y/Z, then rotation about Y from `DirY`; one draw per MD1 component with its bone matrix |
+| `render/enemygroupentity.go` (`ClearEnemies`) | `enemy_models` / `enemy_instances` cleared in `change_room` | Enemy GPU data is released when the room changes |
+
+### Intentional differences from Go
+
+- **Enemies are drawn.** Go loads the EMD but `RenderEnemyEntity` only draws a debug marker. Rust draws the textured, lit and animated model with the camera masks.
+- **Model file from `Id`, not `Type`.** Go names the file from the `Type` byte (offset 4). On the local data that names files that do not exist (ROOM1000: `Type` 0x40, 0x46, 0xC2, 0xC6), while the `Id` byte (offset 3) names an existing file for all 92 enemies the init scripts place (ROOM1000: six `EM01F`). Rust uses `Id` and does not skip enemies whose `Type` or `ModelType` is 0 (73 of the 92, so Go's filter would hide most of them).
+- **Direction.** Go converts `DirY` with 65536 = 360°. Rust uses the 12-bit scale of the other script directions (4096 = 360°, as validated for `NextDir`); values past 4096 wrap.
+- **Extra meshes.** Most enemy MD1 sections have more components than EMR bones (zombies: 17 meshes, 15 bones). Only components with a bone of the same index are drawn; Go's player renderer pairs them by index the same way.
+- **Hierarchy check.** In 9 of the 58 EMD files the EMR mesh-id list runs one byte past the hierarchy region, which the PLD validation rejects. The EMD loader checks only the bone child lists.
+- **Animation.** Go does not animate enemies. Rust loops the first animation set's EDD table (two or more frames) whose EMR root speed is smallest, so an enemy stands instead of walking in place. `Motion` and `Status` are not interpreted.
+- **No collision or AI.** Like Go, enemies do not block the player, move or attack.
+
+### Validation
+
+| Check | Result |
+| --- | --- |
+| `cargo test` | Passed: 87 tests, including the EMD file name, the standing-pose choice and malformed EMD directories |
+| Local `data/Pl0/emd0` | All 58 EMD files (with their TIM) decode: 3–27 bones, 132–5739 vertices |
+| Local room scripts | The init scripts of 20 rooms place 92 enemies of 10 kinds; every kind has an `EM0xx.EMD` file |
+| Windows runtime | ROOM1000 loads its 6 enemies with one shared `EM01F` model (15 bones, 1221 vertices, 512×256 TIM) without errors |

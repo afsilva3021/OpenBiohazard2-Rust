@@ -1061,7 +1061,7 @@ fn parse_directory(bytes: &[u8]) -> Result<[usize; PLD_DIRECTORY_FIELDS], String
     Ok(offsets)
 }
 
-fn read_skeleton(section: &[u8]) -> Result<Skeleton, String> {
+pub(crate) fn read_skeleton(section: &[u8]) -> Result<Skeleton, String> {
     let armatures_offset = read_u16(section, 0, "EMR armature offset")? as usize;
     let count = read_u16(section, 4, "EMR bone count")? as usize;
     let mut relative_positions = Vec::with_capacity(count);
