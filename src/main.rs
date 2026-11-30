@@ -3,6 +3,7 @@ mod app;
 mod fileio;
 mod graphics;
 mod math;
+mod script;
 mod world;
 
 use std::{env, ffi::OsString, path::PathBuf, process};

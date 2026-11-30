@@ -1,4 +1,4 @@
-use std::{error::Error, ffi::CStr, io, path::PathBuf};
+use std::{error::Error, ffi::CStr, io, path::PathBuf, rc::Rc};
 
 use sdl2::{
     controller::{Axis, Button, GameController},
@@ -9,12 +9,13 @@ use sdl2::{
 
 use crate::animation::{bone_transforms, Animation};
 use crate::fileio::rdt::{RdtCameraImage, RdtCameraSession, RdtFile};
-use crate::fileio::scd::{parse_doors, Door};
+use crate::fileio::scd::{load_scripts, Door, Script, AOT_EVENT};
 use crate::fileio::{adt::AdtImage, pld::PldModel};
 use crate::graphics::mask_renderer::MaskRenderer;
 use crate::graphics::model_renderer::{ModelRenderer, Placement};
 use crate::graphics::renderer::Renderer;
 use crate::math::Mat4;
+use crate::script::{aot::AotManager, ScriptHost, ScriptVm};
 use crate::world::{
     parse_rvd, parse_sca, script_direction_degrees, CameraSwitches, CollisionEntity, Player,
     PlayerInput,
@@ -45,17 +46,49 @@ pub struct ModelOverlay {
     pub placement: Placement,
 }
 
-/// Room gameplay: player, SCA collision, RVD camera switches and SCD doors.
+/// Room gameplay: player, SCA collision, RVD camera switches and the room
+/// scripts with the objects they place (doors, items, triggers, ...).
 pub struct Gameplay {
     pub player: Player,
     pub collision: Vec<CollisionEntity>,
     pub switches: CameraSwitches,
-    pub doors: Vec<Door>,
+    pub aot: AotManager,
+    init_script: Rc<Script>,
+    room_script: Rc<Script>,
+    camera_count: usize,
+    /// Camera asked for by the script (`CUT_CHG`), applied by the event loop.
+    camera_request: Option<usize>,
+    /// Event trigger slot the player stood in on the previous frame.
+    last_event: Option<u8>,
+    player_number: u8,
+}
+
+impl ScriptHost for Gameplay {
+    fn aot(&mut self) -> &mut AotManager {
+        &mut self.aot
+    }
+
+    fn player(&mut self) -> &mut Player {
+        &mut self.player
+    }
+
+    /// Go `RemoveCollisionEntity`. Go removes from a copy of its slice header,
+    /// which shifts the following elements and leaves the last one duplicated
+    /// in the room; Rust removes exactly the element with that SCA index.
+    fn disable_collision(&mut self, id: usize) {
+        self.collision.retain(|entity| entity.index != id);
+    }
+
+    /// Go `ChangeCamera` with `ClampNewCameraId`.
+    fn change_camera(&mut self, camera: usize) {
+        self.camera_request = Some(camera.min(self.camera_count.saturating_sub(1)));
+    }
 }
 
 impl Gameplay {
     /// Reads the room's gameplay sections. A section that cannot be read is
-    /// logged and left empty, so the room still opens.
+    /// logged and left empty, so the room still opens. The scripts run later,
+    /// in `ScriptVm::load_room`.
     pub fn load(rdt: &RdtFile, position: [f32; 3], yaw_degrees: f32) -> Self {
         let collision = parse_sca(rdt).unwrap_or_else(|error| {
             eprintln!("Collision disabled: {error}");
@@ -65,32 +98,73 @@ impl Gameplay {
             eprintln!("Automatic camera switching disabled: {error}");
             Vec::new()
         });
-        let doors = parse_doors(rdt).unwrap_or_else(|error| {
-            eprintln!("Doors disabled: {error}");
-            Vec::new()
-        });
+        let (init, room) = load_scripts(rdt);
+        let script = |result: Result<Script, String>| {
+            result.unwrap_or_else(|error| {
+                eprintln!("Room script disabled: {error}");
+                Script::default()
+            })
+        };
+        Self {
+            player: Player::new(position, yaw_degrees),
+            collision,
+            switches: CameraSwitches::new(switches, rdt.cameras.len()),
+            aot: AotManager::default(),
+            init_script: Rc::new(script(init)),
+            room_script: Rc::new(script(room)),
+            camera_count: rdt.cameras.len(),
+            camera_request: None,
+            last_event: None,
+            player_number: rdt.identity.map_or(0, |identity| identity.player),
+        }
+    }
+
+    /// Runs the init script and prepares the room script (Go
+    /// `initScriptOnRoomLoad`), then logs what the scripts placed.
+    fn start_scripts(&mut self, vm: &mut ScriptVm) {
+        let (init, room) = (Rc::clone(&self.init_script), Rc::clone(&self.room_script));
+        vm.load_room(&init, &room, self);
         println!(
-            "Gameplay: {} collision shapes, {} camera-switch regions, {} doors",
-            collision.len(),
-            switches.len(),
-            doors.len()
+            "Gameplay: {} collision shapes, {} camera-switch regions, {} doors, {} items, {} triggers, {} sprites, {} enemies, {} objects",
+            self.collision.len(),
+            self.switches.region_count(),
+            self.aot.doors.len(),
+            self.aot.items.len(),
+            self.aot.triggers.len(),
+            self.aot.sprites.len(),
+            self.aot.enemies.len(),
+            self.aot.objects.len()
         );
-        for door in &doors {
+        for door in &self.aot.doors {
             println!(
                 "  door AOT {}: -> {} camera {}, position {:?}, direction {}",
                 door.aot,
-                door.room_filename(rdt.identity.map_or(0, |identity| identity.player)),
+                door.room_filename(self.player_number),
                 door.camera,
                 door.next_position,
                 door.next_dir
             );
         }
-        Self {
-            player: Player::new(position, yaw_degrees),
-            collision,
-            switches: CameraSwitches::new(switches, rdt.cameras.len()),
-            doors,
+    }
+
+    /// One frame of room script plus Go `handleEventTrigger`. Go starts the
+    /// event on every frame the player stands in it, restarting its thread
+    /// each time; Rust starts it once when the player enters the area.
+    fn run_scripts(&mut self, vm: &mut ScriptVm, elapsed_seconds: f64) {
+        let [x, _, z] = self.player.position;
+        let event = self
+            .aot
+            .trigger_at(x, z)
+            .filter(|trigger| trigger.header.id == AOT_EVENT)
+            .map(|trigger| (trigger.header.aot, trigger.data));
+        if let Some((slot, data)) = event {
+            if self.last_event != Some(slot) {
+                vm.exec_event(&self.room_script, data[0], data[3]);
+            }
         }
+        self.last_event = event.map(|(slot, _)| slot);
+        let room = Rc::clone(&self.room_script);
+        vm.update(&room, elapsed_seconds, self);
     }
 
     /// Go `GetDoorNearPlayer`, extended with a point in front of the player.
@@ -99,10 +173,8 @@ impl Gameplay {
     /// to ROOM1000, so the centre alone can never reach it. Checking
     /// `DOOR_REACH` units ahead too, the player opens a door by facing it.
     fn door_at_player(&self) -> Option<&Door> {
-        let points = [self.player.position, self.player.point_ahead(DOOR_REACH)];
-        points
-            .iter()
-            .find_map(|&[x, _, z]| self.doors.iter().find(|door| door.contains(x, z)))
+        self.aot
+            .door_at(&[self.player.position, self.player.point_ahead(DOOR_REACH)])
     }
 }
 
@@ -118,6 +190,8 @@ struct ModelScene {
     pose: Option<usize>,
     bones: Vec<Mat4>,
     gameplay: Option<Gameplay>,
+    /// Script flags and variables persist across rooms (Go `ScriptDef`).
+    vm: ScriptVm,
 }
 
 impl ModelScene {
@@ -143,15 +217,18 @@ impl ModelScene {
         bone_transforms(&model.skeleton, frame, &mut self.bones);
     }
 
-    /// Moves the player; returns the camera to switch to, if the player
-    /// entered an RVD region (Go `HandleCameraSwitch`).
+    /// Moves the player and runs the room script; returns the camera to
+    /// switch to: one asked for by the script (`CUT_CHG`), else the RVD
+    /// region the player entered (Go `HandleCameraSwitch`).
     fn step_player(&mut self, input: PlayerInput, seconds: f32, camera: usize) -> Option<usize> {
         let gameplay = self.gameplay.as_mut()?;
         gameplay.player.update(input, &gameplay.collision, seconds);
-        gameplay
+        let region = gameplay
             .switches
             .region(gameplay.player.position, camera)
-            .map(|region| usize::from(region.cam1))
+            .map(|region| usize::from(region.cam1));
+        gameplay.run_scripts(&mut self.vm, f64::from(seconds));
+        gameplay.camera_request.take().or(region)
     }
 
     /// Points the model and masks at a camera. Nothing changes on error.
@@ -297,7 +374,11 @@ pub fn run(source: TextureSource) -> AppResult<()> {
             pose: None,
             bones: Vec::new(),
             gameplay,
+            vm: ScriptVm::new(),
         };
+        if let Some(gameplay) = scene.gameplay.as_mut() {
+            gameplay.start_scripts(&mut scene.vm);
+        }
         scene
             .set_camera(
                 session.rdt(),
@@ -776,8 +857,9 @@ fn change_room(
     });
 
     match result {
-        Ok((session, selection, gameplay)) => {
+        Ok((session, selection, mut gameplay)) => {
             report_camera(&session, &selection).ok();
+            gameplay.start_scripts(&mut scene.vm);
             println!(
                 "Entered {} through door AOT {}: position {:?}, yaw {:.1}°",
                 path.display(),

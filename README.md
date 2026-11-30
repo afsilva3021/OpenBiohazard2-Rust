@@ -95,10 +95,11 @@ What runs in this mode:
 - **Camera masks:** PRI tiles from the RDT and the mask TIM stored after the background in `roomcut.bin` are drawn into the depth buffer at Go's `depth × 32` distance, so the player walks behind scenery.
 - **Collision:** SCA rectangles, triangles, circles and ellipses per floor, plus ramps/stairs height and box climbing (Go `world/collision.go`).
 - **Camera switching:** RVD regions switch to the region's `cam1` when the player enters them (Go `world/cameraswitch.go`).
-- **Doors:** `DOOR_AOT_SET` / `DOOR_AOT_SET_4P` from the room's init script (SCD). Standing in a door's area and pressing the action button loads the destination room and camera and places the player at the door's exit position, facing away from it.
+- **Room scripts:** the SCD script VM runs the init script when a room loads and the room script at 30 script frames per second (conditions, flags, variables, loops, switch, sub-functions, event threads). Flags and variables persist across rooms. Scripts place doors, items, triggers, sprites, enemies and objects, change the camera, move the player and remove collision shapes. Event triggers start when the player enters them.
+- **Doors:** set by the room scripts. Standing in a door's area (or facing it from up to 300 units) and pressing the action button loads the destination room and camera and places the player at the door's exit position, facing away from it.
 - **Start position:** Go's debug locations (`game/debug.go`) for ROOM1000, 1010, 1020, 1180, 1190, 11A0 and 11B0 with Go's 180° start rotation. Other rooms cannot be the starting room, but every room is reachable through doors.
 
-Not migrated yet: the room-script VM (conditions, events, cutscenes), locked doors and keys, door-opening animations, items, enemies, environment lighting (RDT LIT; the model is shown at full texture brightness), sound and menus.
+Not migrated yet: drawing and picking up items, enemies (models are recorded but not drawn), sprites, environment lighting (RDT LIT; the model is shown at full texture brightness), menus, locked doors and keys, door-opening animations, script cutscene commands (player motion, messages, sound) and sound.
 
 ### Console Zero cartridge
 

@@ -303,3 +303,39 @@ These stages turn the static overlay into a playable room. The Go tree was again
 | `cargo test` | Passed: 51 tests, including synthetic SCD scripts (multiple functions, skipped instructions, AOT slot replacement, broken tables) and the door area test |
 | Real data scan (local `data/Pl0/Rdt`) | 125 rooms, 245 doors: every destination RDT exists and every destination camera has a roomcut slot |
 | Windows runtime | ROOM1000 loads with 1 door to ROOM1010 camera 0 at (-15332, 0, -11799) |
+
+## Etapa 13 — script VM
+
+| Go source | Rust | Behavior |
+| --- | --- | --- |
+| `fileio/rdt_scd.go` | `fileio/scd.rs` (`Script`, `instruction_size`, record decoders) | Init (RDT offset 16) and room (offset 17) scripts; u16 function table; byte offsets as program counters |
+| `script/script.go`, `scriptthread.go` | `script::ScriptVm`, `Thread` | 20 threads, 4 levels × 8-entry if stack × 4 loop states; `RunScriptThread` / `RunScriptUntilBreakControlFlow` / `ShouldTerminate` / `JumpToNextLocationOnStack` |
+| `script/scriptcontrolflow.go` | `ScriptVm::execute` | `IF`/`ELSE`/`END_IF`, `SLEEP`/`SLEEPING`, `FOR`/`FOR_END`, `SWITCH`/`CASE`/`DEFAULT`/`END_SWITCH`, `GOSUB`, `BREAK`; `GOTO` disabled as in Go |
+| `script/scriptevent.go` | `evt_exec`, `EVT_END` | Thread start on a given or the first idle thread; return from `GOSUB` or thread end |
+| `script/scriptcalculator.go` | `CHECK`, `SET_BIT`, `COMPARE`, `SAVE`, `COPY`, `CALC`, `CALC2`, `calculate` | Bit arrays and variables, persistent across rooms (Go `ScriptDef`) |
+| `script/scriptaot.go`, `world/aot.go` | `script::aot::AotManager` | `AOT_SET(_4P)`, `DOOR_AOT_SET(_4P)`, `ITEM_AOT_SET(_4P)`, `AOT_RESET`; per-room lists of doors, items and triggers |
+| `script/script.go` (`CutChg`, `WorkSet`, `PosSet`, `MemberSet`, `ScaIdSet`, `ObjModelSet`, `SceEmSet`), `scriptsprite.go` | `ScriptHost` (`Gameplay`) | Camera change (clamped), player position and rotation (member 15), object rotation, collision removal; sprites, enemies and objects are recorded for later stages |
+| `state/gamestate.go` (`initScriptOnRoomLoad`, `runGameLoop`, `handleEventTrigger`) | `Gameplay::start_scripts`, `Gameplay::run_scripts` | Init script once on thread 0 function 0; room script on threads 0 (function 0) and 1 (function 1); `AOT_EVENT` (5) triggers run `EVT_EXEC(data[0], data[3])` |
+
+Opcodes with an effect: `EVT_END`, `EVT_EXEC`, `IF_START`, `ELSE_START`, `END_IF`, `SLEEP`, `SLEEPING`, `FOR`, `FOR_END`, `SWITCH`, `END_SWITCH`, `GOSUB`, `BREAK`, `CHECK`, `SET_BIT`, `COMPARE`, `SAVE`, `COPY`, `CALC`, `CALC2`, `CUT_CHG`, `AOT_SET`, `AOT_SET_4P`, `OBJ_MODEL_SET`, `WORK_SET`, `POS_SET`, `MEMBER_SET`, `SCA_ID_SET`, `SCE_ESPR_ON`, `DOOR_AOT_SET`, `DOOR_AOT_SET_4P`, `SCE_EM_SET`, `AOT_RESET`, `ITEM_AOT_SET`, `ITEM_AOT_SET_4P`. Every other opcode is skipped, as in Go (including `EVT_NEXT`, `EVT_CHAIN`, `EVT_KILL`, `WHILE`, `DO`, `GOTO`, `CUT_OLD`, `CUT_AUTO`, `CUT_REPLACE`, `DIR_SET`, `AOT_ON`, `MEMBER_CMP` and the `PLC_*` commands).
+
+### Intentional differences from Go
+
+- **Byte-offset program counters.** Go copies each function into a map and stops copying at its first `EVT_END`, so code after an early `EVT_END` (inside `if`/`else`) is lost and the thread is terminated. Rust executes the raw bytes; relative jumps land on the same instructions.
+- **Complete opcode lengths.** Go's size table lacks 39 RE2 opcodes (27, 28, 30, 31, 56, 69, 73, 74, 79, 85, 86, 112–121, 124–142). On the local data, room scripts use 56, 116, 117 and 133, and Go stops decoding there. Rust adds the RE2 lengths; they agree with every length Go defines and each resumes on a valid instruction.
+- **`GOSUB` return keeps the caller's stack.** Go's `EVT_END` restores the stack index from the sub-function's if counter (read before leaving it), which empties the caller's stack; a `GOSUB` inside an `IF` with an `ELSE` then pops below zero (ROOM1110, 1150, 2040, 4030, 5000, 7020 and others). Rust restores it from the caller's level.
+- **`CALC` value and `CALC2`.** Go reads `CALC`'s 16-bit value as one byte and decodes `CALC2` with the `CALC` layout. Rust reads the signed 16-bit value and uses the `CALC2` layout (operation, variable, source variable).
+- **Errors stop one thread, not the game.** Go aborts on an empty stack, an unknown switch entry or an invalid calculator operation, and loops forever on `SLEEP 0`. Rust stops only that thread with a message, ends `SLEEP` at a count ≤ 0, leaves the value unchanged on division by zero and limits a thread to 10,000 instructions per script frame.
+- **Room load resets the init threads.** Go keeps threads the init script left running and later runs them with the room script's data. Rust resets all threads between the two scripts.
+- **One pass per script frame.** Go shares one 30 Hz accumulator across its thread loop, so at 60 fps only some threads run on a given frame. Rust runs every thread once per script frame.
+- **Events start once.** Go calls `EVT_EXEC` on every frame the player stands in an `AOT_EVENT` area, restarting the event each frame. Rust starts it when the player enters the area.
+- **AOT slots.** Go appends every `*_AOT_SET`; Rust replaces an entry of the same kind and slot (doors, items and triggers stay separate lists, as in Go). Treating the slot as shared across kinds removed doors in rooms such as ROOM1010, so it was not kept.
+- **`SCA_ID_SET` removes exactly one shape.** Go removes from a copy of the slice header, which shifts the elements and duplicates the last one. Rust removes the shape with that SCA index. A non-zero flag (re-enable) is ignored, as in Go.
+
+### Validation
+
+| Check | Result |
+| --- | --- |
+| `cargo test` | Passed: 70 tests, including synthetic scripts for each opcode group (if/else, failed conditions, switch, for, gosub inside if/else, sleep timing, event threads, variables and calculator, player and collision effects, runaway and broken scripts, persistent flags) and the AOT slot rules |
+| Real data, local `data/Pl0/Rdt` (125 rooms; init script, then 600 room-script frames at 60 fps) | No panic and no stopped thread. Doors: 273 (the Etapa 12 init-script scan found 245); 13 rooms gain doors set by the room script and 4 rooms lose doors placed inside conditions that are false with fresh flags. Also 174 items, 559 triggers, 28 sprites, 232 enemies, 397 objects; 26 collision shapes removed by scripts |
+| Windows runtime | ROOM1000 loads with 1 door, 13 triggers and 6 enemies recorded |
