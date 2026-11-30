@@ -31,6 +31,8 @@ use crate::script::{
     aot::{AotManager, NO_MODEL},
     ScriptHost, ScriptVm,
 };
+use crate::ui::menu::MenuInput;
+use crate::ui::{GameState, MenuFlow, MenuResources};
 use crate::world::{
     parse_rvd, parse_sca, script_direction_degrees, CameraSwitches, CollisionEntity, Player,
     PlayerInput,
@@ -608,7 +610,64 @@ pub struct RdtCameraSource {
     pub gameplay: Option<Gameplay>,
 }
 
+/// Menus (Etapa 18): where the menu pictures are and whether the program
+/// starts on the title menu (`--game`) or directly in the room (`--play`).
+pub struct UiConfig {
+    pub common_data: Option<PathBuf>,
+    pub start_in_menu: bool,
+}
+
 pub fn run(source: TextureSource) -> AppResult<()> {
+    run_with_ui(source, None)
+}
+
+/// Menu pictures, their state machine and the 2D renderer that shows them.
+struct MenuLayer {
+    resources: MenuResources,
+    flow: MenuFlow,
+    renderer: Renderer,
+}
+
+impl MenuLayer {
+    fn new(config: &UiConfig, drawable: (u32, u32)) -> Result<Self, String> {
+        let dir = config
+            .common_data
+            .as_deref()
+            .ok_or_else(|| "no Common/Data folder was found next to the RDT".to_owned())?;
+        let resources = MenuResources::load(dir)?;
+        let renderer = Renderer::from_rgba(
+            drawable.0,
+            drawable.1,
+            resources.screen.width() as u32,
+            resources.screen.height() as u32,
+            resources.screen.rgba().to_vec(),
+            "menu screen",
+        )?;
+        let state = if config.start_in_menu {
+            GameState::MainMenu
+        } else {
+            GameState::MainGame
+        };
+        println!("Menus loaded from {}", dir.display());
+        Ok(Self {
+            resources,
+            flow: MenuFlow::new(state),
+            renderer,
+        })
+    }
+
+    /// Redraws the menu picture when it changed and uploads it in place.
+    fn refresh(&mut self, inventory: &Inventory) {
+        let MenuResources { images, screen } = &mut self.resources;
+        if self.flow.draw(screen, images, inventory) {
+            if let Err(error) = self.renderer.update_texture(screen.rgba()) {
+                eprintln!("Could not update the menu screen: {error}");
+            }
+        }
+    }
+}
+
+pub fn run_with_ui(source: TextureSource, ui: Option<UiConfig>) -> AppResult<()> {
     let sdl = sdl2::init().map_err(|error| sdl_error("initialize SDL2", error))?;
     let video = sdl
         .video()
@@ -747,6 +806,18 @@ pub fn run(source: TextureSource) -> AppResult<()> {
     let mut controllers: Vec<GameController> = Vec::new();
     let mut exit_hold_seconds = 0.0_f64;
     let mut action_was_down = false;
+    let mut menu_buttons_before = MenuButtons::default();
+    // Menus need the game scene (inventory) and the user's menu pictures.
+    let mut menus = match (ui.as_ref(), model_renderer.as_ref()) {
+        (Some(config), Some(_)) => match MenuLayer::new(config, window.drawable_size()) {
+            Ok(layer) => Some(layer),
+            Err(error) => {
+                eprintln!("Menus disabled: {error}");
+                None
+            }
+        },
+        _ => None,
+    };
 
     'main_loop: loop {
         for event in events.poll_iter() {
@@ -775,7 +846,7 @@ pub fn run(source: TextureSource) -> AppResult<()> {
                     keycode: Some(Keycode::PageUp),
                     repeat: false,
                     ..
-                } => {
+                } if in_game(&menus) => {
                     if let Some(active_camera) = active_camera.as_mut() {
                         switch_camera(
                             active_camera,
@@ -789,7 +860,7 @@ pub fn run(source: TextureSource) -> AppResult<()> {
                     keycode: Some(Keycode::PageDown),
                     repeat: false,
                     ..
-                } => {
+                } if in_game(&menus) => {
                     if let Some(active_camera) = active_camera.as_mut() {
                         switch_camera(
                             active_camera,
@@ -833,6 +904,9 @@ pub fn run(source: TextureSource) -> AppResult<()> {
                 } => {
                     let (drawable_width, drawable_height) = window.drawable_size();
                     renderer.resize(drawable_width, drawable_height);
+                    if let Some(menus) = menus.as_mut() {
+                        menus.renderer.resize(drawable_width, drawable_height);
+                    }
                     if let (Some(scene), Some((session, camera_index))) =
                         (model_renderer.as_mut(), active_camera.as_ref())
                     {
@@ -864,6 +938,29 @@ pub fn run(source: TextureSource) -> AppResult<()> {
         };
         if exit_hold_seconds >= 1.0 {
             break 'main_loop;
+        }
+
+        // Menus (Go game-state machine). While a menu is open the room is
+        // paused: no movement, scripts or animation.
+        let menu_buttons = read_menu_buttons(&events, &controllers);
+        let menu_input = menu_buttons.pressed_since(menu_buttons_before);
+        menu_buttons_before = menu_buttons;
+        if let (Some(layer), Some(scene)) = (menus.as_mut(), model_renderer.as_ref()) {
+            let state_before = layer.flow.state();
+            if layer.flow.update(menu_input, elapsed_seconds) {
+                layer.refresh(&scene.inventory);
+            }
+            let state = layer.flow.state();
+            if state != state_before {
+                println!("Game state: {state_before:?} -> {state:?}");
+            }
+            if state != GameState::MainGame || state_before != GameState::MainGame {
+                // Leaving a menu this frame must not also pick up or open.
+                action_was_down = true;
+                layer.renderer.render();
+                window.gl_swap_window();
+                continue;
+            }
         }
         // Large gaps (loading a camera) must not teleport the player.
         let step = elapsed_seconds.min(0.1) as f32;
@@ -899,10 +996,66 @@ pub fn run(source: TextureSource) -> AppResult<()> {
         window.gl_swap_window();
     }
 
+    drop(menus);
     drop(model_renderer);
     drop(renderer);
     drop(gl_context);
     Ok(())
+}
+
+fn in_game(menus: &Option<MenuLayer>) -> bool {
+    match menus {
+        Some(layer) => layer.flow.state() == GameState::MainGame,
+        None => true,
+    }
+}
+
+/// Held menu buttons (Go `client/inputhandler.go`): arrows, Enter (action),
+/// Tab (inventory). Space / Left Ctrl also confirm, as in the room. On a
+/// controller: D-pad, A (confirm), Start (inventory, unless Select is held for
+/// the exit combination) and B (leave the inventory).
+#[derive(Clone, Copy, Default)]
+struct MenuButtons(MenuInput);
+
+impl MenuButtons {
+    fn pressed_since(self, before: MenuButtons) -> MenuInput {
+        let (now, was) = (self.0, before.0);
+        MenuInput {
+            up: now.up && !was.up,
+            down: now.down && !was.down,
+            left: now.left && !was.left,
+            right: now.right && !was.right,
+            action: now.action && !was.action,
+            inventory: now.inventory && !was.inventory,
+            back: now.back && !was.back,
+        }
+    }
+}
+
+fn read_menu_buttons(events: &sdl2::EventPump, controllers: &[GameController]) -> MenuButtons {
+    let keys = events.keyboard_state();
+    let mut held = MenuInput {
+        up: keys.is_scancode_pressed(Scancode::Up),
+        down: keys.is_scancode_pressed(Scancode::Down),
+        left: keys.is_scancode_pressed(Scancode::Left),
+        right: keys.is_scancode_pressed(Scancode::Right),
+        action: keys.is_scancode_pressed(Scancode::Return)
+            || keys.is_scancode_pressed(Scancode::Space)
+            || keys.is_scancode_pressed(Scancode::LCtrl),
+        inventory: keys.is_scancode_pressed(Scancode::Tab),
+        back: keys.is_scancode_pressed(Scancode::Backspace)
+            && !keys.is_scancode_pressed(Scancode::Return),
+    };
+    for pad in controllers {
+        held.up |= pad.button(Button::DPadUp);
+        held.down |= pad.button(Button::DPadDown);
+        held.left |= pad.button(Button::DPadLeft);
+        held.right |= pad.button(Button::DPadRight);
+        held.action |= pad.button(Button::A);
+        held.inventory |= pad.button(Button::Start) && !pad.button(Button::Back);
+        held.back |= pad.button(Button::B);
+    }
+    MenuButtons(held)
 }
 
 fn playing(scene: &Option<ModelScene>) -> bool {

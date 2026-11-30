@@ -452,3 +452,41 @@ Opcodes with an effect: `EVT_END`, `EVT_EXEC`, `IF_START`, `ELSE_START`, `END_IF
 | Local `data/Pl0/emd0` | All 58 EMD files (with their TIM) decode: 3–27 bones, 132–5739 vertices |
 | Local room scripts | The init scripts of 20 rooms place 92 enemies of 10 kinds; every kind has an `EM0xx.EMD` file |
 | Windows runtime | ROOM1000 loads its 6 enemies with one shared `EM01F` model (15 bones, 1221 vertices, 512×256 TIM) without errors |
+
+## Etapa 18 — menus and UI
+
+| Go source | Rust | Behavior |
+| --- | --- | --- |
+| `state/gamestatemanager.go`, `state/*menustate.go`, `state/inputhandler.go` (`HandleInventoryToggle`) | `ui::GameState`, `ui::MenuFlow` | Main menu → Load Game (save screen), New Game (room), Special (Gallery does nothing, Exit → main menu), Option does nothing; Tab toggles the inventory; the inventory Exit tab returns to the room; entering a state resets its menu |
+| `ui/menu.go` | `ui::menu::Menu` | Up/down clamped at both ends; action selects |
+| `ui/inventorymenu.go` | `ui::menu::InventoryMenu` | Status fields, 2×4 grid, reserved slot above slot 1, top tabs File/Map/Item/Exit, cursor blink 50–120 in steps of 3 every 30 ms |
+| `ui/inventorymanager.go` | `inventory::Inventory` (Etapa 15) | Slots drawn from the player's real inventory, including pickups |
+| `ui/menuplayerhealth.go` | `ui::health` | Five ECG views, one column every 30 ms, wrap at 128, per-column fade; Go always shows "fine" |
+| `ui_render/menumain.go`, `menusave.go`, `menuinventory.go` | `ui::screens` | Same source rectangles, positions and brightness factors |
+| `resource/image16bit.go`, `render/screenimagemanager.go` | `ui::image::UiImage` | 320×240 composition; transparent source pixels skipped; brightness floored per channel; `convert16BitColor` |
+| `resource/loader.go`, `fileio.LoadTIMImages` | `ui::image::load_tim_images`, `load_adt_image` | TIMs stored back to back until the end of the file |
+| `client/inputhandler.go` | `app::read_menu_buttons` | Edge-triggered menu buttons (`IsActiveOnce`) |
+
+### Commands
+
+- `--game [DATA_DIR]` starts on the title menu, as Go's `main.go` does; New Game enters ROOM1000 at Go's debug start position.
+- `--play` still starts directly in the room; Tab opens the inventory when the menu pictures are found next to the RDT (`data/Common/Data`).
+
+### Intentional differences from Go
+
+- **Pictures are loaded once** at start-up. Go reloads the menu files every time a state is entered.
+- **The menu picture is uploaded only when it changes** (cursor move, ECG step, blink step), with `glTexSubImage2D` into one texture, instead of every frame.
+- **Controller and extra keys.** Go only has Enter (action), arrows and Tab. Rust also accepts Space / Left Ctrl to confirm, Backspace or controller B to leave the inventory, controller A to confirm and Start to open the inventory (ignored while Select is held, so Start+Select still quits).
+- **The room pauses** while a menu is open; leaving a menu does not also trigger the room action button in the same frame.
+- **Case-insensitive file lookup.** Go uses `Common/DATP`; this install has `Common/Data`. Rust looks for `Data` or `DATP` and matches file names ignoring case.
+- **Missing pictures disable the menus** with a warning instead of stopping the program.
+- **Inventory icons** come from the real inventory (Etapa 15 pickups), not only Go's fixed starting items.
+- Go draws the second pipe right of the portrait at `y = HEALTH_POS_X + 2`; kept as is.
+
+### Validation
+
+| Check | Result |
+| --- | --- |
+| `cargo test` | Passed: 104 tests, including menu routing, inventory grid navigation, cursor blink, ECG timing and colours, picture composition (transparency, brightness, clipping), back-to-back TIMs and case-insensitive lookup |
+| Local `data/Common/Data` | `Tit_bg.adt` and `type00.adt` 320×240; `tmojipal.bin` 3 TIMs, `st0_pl.tim` 8 TIMs, `itemall.bin` 3 TIMs; main, special, save and inventory screens compose with every pixel covered |
+| Windows runtime | `--game` and `--play` load the menu pictures and run without errors |

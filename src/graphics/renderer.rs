@@ -187,6 +187,11 @@ impl Renderer {
         Ok(())
     }
 
+    /// Updates the current texture in place; the size must not change.
+    pub fn update_texture(&self, pixels: &[u8]) -> Result<(), String> {
+        self.texture.update_rgba(pixels)
+    }
+
     pub fn render(&self) {
         unsafe {
             gl::ClearColor(0.02, 0.04, 0.08, 1.0);

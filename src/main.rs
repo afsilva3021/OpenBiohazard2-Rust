@@ -5,6 +5,7 @@ mod graphics;
 mod inventory;
 mod math;
 mod script;
+mod ui;
 mod world;
 
 use std::{env, ffi::OsString, path::PathBuf, process};
@@ -100,36 +101,37 @@ fn run() -> Result<(), String> {
                 .get(4)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("data/Common/bin/roomcut.bin"));
-            let rdt = fileio::rdt::RdtFile::open(&rdt_path)?;
-            let (position, yaw_degrees) = go_diagnostic_player_transform(&rdt)?;
-            let static_model = fileio::pld::load_static_pld(&pld_path)?;
-            report_model(&pld_path, &static_model);
-            let model = fileio::pld::load_pld(&pld_path)?;
-            report_animation(&model);
-            println!(
-                "PLD placement: Go debug start position {position:?}, yaw={yaw_degrees}° (not a gameplay spawn)"
-            );
-            print_rdt(&rdt);
-            let gameplay = app::Gameplay::load(&rdt, position, yaw_degrees);
-            let mut session = fileio::rdt::RdtCameraSession::open(rdt, &bin_path, camera_index)?;
-            let initial = session.load_camera(camera_index)?;
-            app::report_camera(&session, &initial)?;
-            report_image(&bin_path.display().to_string(), &initial.image);
-            app::run(app::TextureSource::RdtCamera(Box::new(
-                app::RdtCameraSource {
-                    session,
-                    initial,
-                    model: Some(app::ModelOverlay {
-                        model,
-                        placement: graphics::model_renderer::Placement {
-                            position,
-                            yaw_degrees,
-                        },
-                    }),
-                    gameplay: Some(gameplay),
+            // data/Pl0/Rdt/ROOM….RDT → data/Common/Data (menu pictures).
+            let common_data = rdt_path.ancestors().nth(3).and_then(ui::common_data_dir);
+            play(
+                &rdt_path,
+                camera_index,
+                &pld_path,
+                &bin_path,
+                app::UiConfig {
+                    common_data,
+                    start_in_menu: false,
                 },
-            )))
-            .map_err(|error| error.to_string())
+            )
+        }
+        "--game" if args.len() <= 2 => {
+            // Title menu first (Go main.go); "New Game" starts ROOM1000 at
+            // Go's debug start position.
+            let data = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("data"));
+            let common_data = ui::common_data_dir(&data);
+            play(
+                &data.join("Pl0").join("Rdt").join("ROOM1000.RDT"),
+                0,
+                &data.join("Pl0").join("PLD").join("PL00.PLD"),
+                &data.join("Common").join("bin").join("roomcut.bin"),
+                app::UiConfig {
+                    common_data,
+                    start_in_menu: true,
+                },
+            )
         }
         "--inspect-pld" if args.len() == 2 => {
             let path = PathBuf::from(&args[1]);
@@ -189,6 +191,47 @@ fn run() -> Result<(), String> {
         }
         _ => Err(usage_error()),
     }
+}
+
+/// Loads a room, its camera and the player model, then runs the game loop.
+fn play(
+    rdt_path: &std::path::Path,
+    camera_index: usize,
+    pld_path: &std::path::Path,
+    bin_path: &std::path::Path,
+    ui_config: app::UiConfig,
+) -> Result<(), String> {
+    let rdt = fileio::rdt::RdtFile::open(rdt_path)?;
+    let (position, yaw_degrees) = go_diagnostic_player_transform(&rdt)?;
+    let static_model = fileio::pld::load_static_pld(pld_path)?;
+    report_model(pld_path, &static_model);
+    let model = fileio::pld::load_pld(pld_path)?;
+    report_animation(&model);
+    println!(
+        "PLD placement: Go debug start position {position:?}, yaw={yaw_degrees}° (not a gameplay spawn)"
+    );
+    print_rdt(&rdt);
+    let gameplay = app::Gameplay::load(&rdt, position, yaw_degrees);
+    let mut session = fileio::rdt::RdtCameraSession::open(rdt, bin_path, camera_index)?;
+    let initial = session.load_camera(camera_index)?;
+    app::report_camera(&session, &initial)?;
+    report_image(&bin_path.display().to_string(), &initial.image);
+    app::run_with_ui(
+        app::TextureSource::RdtCamera(Box::new(app::RdtCameraSource {
+            session,
+            initial,
+            model: Some(app::ModelOverlay {
+                model,
+                placement: graphics::model_renderer::Placement {
+                    position,
+                    yaw_degrees,
+                },
+            }),
+            gameplay: Some(gameplay),
+        })),
+        Some(ui_config),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn parse_index(value: &OsString) -> Result<usize, String> {
@@ -333,6 +376,7 @@ fn print_usage() {
          cargo run --release -- --bin INPUT.BIN ENTRY_INDEX\n\
          cargo run --release -- --rdt INPUT.RDT [CAMERA_INDEX [ROOMCUT.BIN]]\n\
          cargo run --release -- --play INPUT.RDT CAMERA_INDEX MODEL.PLD [ROOMCUT.BIN]\n\
+         cargo run --release -- --game [DATA_DIR]\n\
          cargo run --release -- --inspect-pld MODEL.PLD\n\
          cargo run --release -- --decode-rdt INPUT.RDT CAMERA_INDEX OUTPUT.PNG [ROOMCUT.BIN]\n\
          cargo run --release -- --decode-adt INPUT.ADT OUTPUT.PNG\n\
@@ -340,7 +384,9 @@ fn print_usage() {
          With no arguments, the SDL2 window uses assets/test_texture.png.\n\
          --rdt without a camera lists metadata; with a camera it renders the Go-mapped roomcut image.\n\
          --play (alias --rdt-model) walks the textured, animated PLD model through the room:\n\
-         arrows/D-pad move, Page Up/Down switch cameras, Esc or Start+Select (1 s) quits.\n\
+         arrows/D-pad move, Space/A acts, Tab/Start opens the inventory, Page Up/Down switch\n\
+         cameras, Esc or Start+Select (1 s) quits.\n\
+         --game opens the title menu (DATA_DIR defaults to data); New Game starts ROOM1000.\n\
          Diagnostic PNG output can be placed under target/diagnostics/ to keep it ignored by Git."
     );
 }
