@@ -29,7 +29,10 @@ fn main() {
     let dll = lib_dir.join("SDL2.dll");
     // Rerun when the library appears or moves; a stale cached result (e.g. a
     // `target/` copied from another checkout) would otherwise skip linking.
-    println!("cargo:rerun-if-changed={}", lib_dir.join("SDL2.lib").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        lib_dir.join("SDL2.lib").display()
+    );
 
     if !lib_dir.join("SDL2.lib").is_file() {
         println!(
