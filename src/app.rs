@@ -1,4 +1,4 @@
-use std::{error::Error, ffi::CStr, io, path::PathBuf, rc::Rc};
+use std::{collections::HashMap, error::Error, ffi::CStr, io, path::PathBuf, rc::Rc};
 
 use sdl2::{
     controller::{Axis, Button, GameController},
@@ -9,13 +9,18 @@ use sdl2::{
 
 use crate::animation::{bone_transforms, Animation};
 use crate::fileio::rdt::{RdtCameraImage, RdtCameraSession, RdtFile};
-use crate::fileio::scd::{load_scripts, Door, Script, AOT_EVENT};
+use crate::fileio::room_items::{parse_room_object_models, RoomObjectModel};
+use crate::fileio::scd::{load_scripts, Door, ItemAot, Script, AOT_EVENT};
 use crate::fileio::{adt::AdtImage, pld::PldModel};
 use crate::graphics::mask_renderer::MaskRenderer;
 use crate::graphics::model_renderer::{ModelLight, ModelRenderer, Placement};
 use crate::graphics::renderer::Renderer;
+use crate::inventory::Inventory;
 use crate::math::Mat4;
-use crate::script::{aot::AotManager, ScriptHost, ScriptVm};
+use crate::script::{
+    aot::{AotManager, NO_MODEL},
+    ScriptHost, ScriptVm,
+};
 use crate::world::{
     parse_rvd, parse_sca, script_direction_degrees, CameraSwitches, CollisionEntity, Player,
     PlayerInput,
@@ -61,6 +66,9 @@ pub struct Gameplay {
     /// Event trigger slot the player stood in on the previous frame.
     last_event: Option<u8>,
     player_number: u8,
+    /// Room object models (RDT offset 10), indexed by `OBJ_MODEL_SET`'s
+    /// object index as in Go's `ItemModelData`.
+    object_models: Vec<Option<RoomObjectModel>>,
 }
 
 impl ScriptHost for Gameplay {
@@ -116,6 +124,7 @@ impl Gameplay {
             camera_request: None,
             last_event: None,
             player_number: rdt.identity.map_or(0, |identity| identity.player),
+            object_models: parse_room_object_models(rdt),
         }
     }
 
@@ -124,6 +133,7 @@ impl Gameplay {
     fn start_scripts(&mut self, vm: &mut ScriptVm) {
         let (init, room) = (Rc::clone(&self.init_script), Rc::clone(&self.room_script));
         vm.load_room(&init, &room, self);
+        self.aot.remove_picked_items(|index| vm.item_picked(index));
         println!(
             "Gameplay: {} collision shapes, {} camera-switch regions, {} doors, {} items, {} triggers, {} sprites, {} enemies, {} objects",
             self.collision.len(),
@@ -165,6 +175,44 @@ impl Gameplay {
         self.last_event = event.map(|(slot, _)| slot);
         let room = Rc::clone(&self.room_script);
         vm.update(&room, elapsed_seconds, self);
+        self.aot.remove_picked_items(|index| vm.item_picked(index));
+    }
+
+    /// Same probes as doors: the player's centre and `DOOR_REACH` ahead.
+    fn item_at_player(&self) -> Option<&ItemAot> {
+        self.aot
+            .item_at(&[self.player.position, self.player.point_ahead(DOOR_REACH)])
+    }
+
+    /// Takes the item the player stands at or faces. Go has no pickup: Rust
+    /// adds it to the inventory, records its `ItemPickedIndex` so it does not
+    /// come back, and hides its model. Returns false when there is no item
+    /// or the inventory is full.
+    fn pick_up_item(&mut self, vm: &mut ScriptVm, inventory: &mut Inventory) -> bool {
+        let Some(item) = self.item_at_player().cloned() else {
+            return false;
+        };
+        let Some(slot) = inventory.add(item.item_id, item.amount) else {
+            println!(
+                "Inventory full: item {} (amount {}) stays in the room",
+                item.item_id, item.amount
+            );
+            return true;
+        };
+        vm.mark_item_picked(item.picked_index);
+        self.aot.remove_picked_items(|index| vm.item_picked(index));
+        println!(
+            "Picked up item {} ×{} (AOT {}, picked flag {}) into inventory slot {slot}",
+            item.item_id, item.amount, item.header.aot, item.picked_index
+        );
+        let carried: Vec<String> = inventory
+            .slots()
+            .iter()
+            .filter(|slot| slot.id != 0)
+            .map(|slot| format!("{}×{}", slot.id, slot.amount))
+            .collect();
+        println!("Inventory: {}", carried.join(", "));
+        true
     }
 
     /// Go `GetDoorNearPlayer`, extended with a point in front of the player.
@@ -192,6 +240,14 @@ struct ModelScene {
     gameplay: Option<Gameplay>,
     /// Script flags and variables persist across rooms (Go `ScriptDef`).
     vm: ScriptVm,
+    inventory: Inventory,
+    /// GPU meshes of the room's object models, by object index; created on
+    /// first use and dropped on a room change.
+    /// `None` marks an object whose mesh could not be built (logged once).
+    object_renderers: HashMap<u8, Option<ModelRenderer>>,
+    /// Active camera matrix and light, applied to the object meshes.
+    view_projection: Mat4,
+    light: ModelLight,
 }
 
 impl ModelScene {
@@ -215,6 +271,43 @@ impl ModelScene {
             .current_frame()
             .and_then(|index| model.frames.get(index));
         bone_transforms(&model.skeleton, frame, &mut self.bones);
+        self.upload_objects();
+    }
+
+    /// Go `SetItemEntity`: builds the mesh of every placed object once.
+    /// Object index 255 is skipped as in Go; an index without a model is
+    /// logged once (Go would index out of range).
+    fn upload_objects(&mut self) {
+        let Some(gameplay) = self.gameplay.as_ref() else {
+            return;
+        };
+        for object in &gameplay.aot.objects {
+            let index = object.object_index;
+            if index == NO_MODEL || self.object_renderers.contains_key(&index) {
+                continue;
+            }
+            let Some(Some(model)) = gameplay.object_models.get(usize::from(index)) else {
+                eprintln!("Object {index}: the room has no model with that index");
+                self.object_renderers.insert(index, None);
+                continue;
+            };
+            match ModelRenderer::from_mesh(
+                &model.vertices,
+                &model.components,
+                &model.texture,
+                &format!("room object {index} TIM"),
+            ) {
+                Ok(mut renderer) => {
+                    renderer.set_view_projection(self.view_projection);
+                    renderer.set_light(self.light);
+                    self.object_renderers.insert(index, Some(renderer));
+                }
+                Err(error) => {
+                    eprintln!("Object {index}: {error}");
+                    self.object_renderers.insert(index, None);
+                }
+            }
+        }
     }
 
     /// Moves the player and runs the room script; returns the camera to
@@ -260,6 +353,12 @@ impl ModelScene {
             }
         };
         self.renderer.set_light(light);
+        self.view_projection = view_projection;
+        self.light = light;
+        for object in self.object_renderers.values_mut().flatten() {
+            object.set_view_projection(view_projection);
+            object.set_light(light);
+        }
         self.background = background;
         Ok(())
     }
@@ -270,6 +369,23 @@ impl ModelScene {
             gl::Clear(gl::DEPTH_BUFFER_BIT);
         }
         self.masks.render();
+        if let Some(gameplay) = self.gameplay.as_ref() {
+            for object in &gameplay.aot.objects {
+                let Some(Some(renderer)) = self.object_renderers.get(&object.object_index) else {
+                    continue;
+                };
+                let yaw_degrees = object
+                    .rotation_degrees
+                    .unwrap_or_else(|| script_direction_degrees(object.direction[1]));
+                renderer.render(
+                    &Placement {
+                        position: object.position.map(f32::from),
+                        yaw_degrees,
+                    },
+                    &[],
+                );
+            }
+        }
         self.renderer.render(&self.overlay.placement, &self.bones);
     }
 }
@@ -383,6 +499,10 @@ pub fn run(source: TextureSource) -> AppResult<()> {
             bones: Vec::new(),
             gameplay,
             vm: ScriptVm::new(),
+            inventory: Inventory::new(),
+            object_renderers: HashMap::new(),
+            view_projection: crate::math::identity(),
+            light: ModelLight::FULL,
         };
         if let Some(gameplay) = scene.gameplay.as_mut() {
             gameplay.start_scripts(&mut scene.vm);
@@ -539,10 +659,15 @@ pub fn run(source: TextureSource) -> AppResult<()> {
                 }
             }
             let action_pressed = input.action && !action_was_down;
+            // An item in reach is taken before a door is opened.
+            let took_item = action_pressed
+                && scene.gameplay.as_mut().is_some_and(|gameplay| {
+                    gameplay.pick_up_item(&mut scene.vm, &mut scene.inventory)
+                });
             let door = scene
                 .gameplay
                 .as_ref()
-                .filter(|_| action_pressed)
+                .filter(|_| action_pressed && !took_item)
                 .and_then(Gameplay::door_at_player)
                 .cloned();
             if let Some(door) = door {
@@ -826,9 +951,14 @@ fn change_room(
     let archive_path = active_camera.0.archive_path().to_path_buf();
     let camera_index = usize::from(door.camera);
     if door.key_id != 0 {
+        // Go never checks door keys. The meaning of KeyId/KeyType (lock flag
+        // vs. key item) is not established in the Go reference, so the door
+        // still opens; the log shows whether a matching item is carried.
         println!(
-            "Door AOT {} needs key {}; the inventory is not migrated, so it opens anyway",
-            door.aot, door.key_id
+            "Door AOT {} has key id {} (carried: {}); keys are not checked, as in Go",
+            door.aot,
+            door.key_id,
+            scene.inventory.contains(u16::from(door.key_id))
         );
     }
 
@@ -868,6 +998,7 @@ fn change_room(
         Ok((session, selection, mut gameplay)) => {
             report_camera(&session, &selection).ok();
             gameplay.start_scripts(&mut scene.vm);
+            scene.object_renderers.clear();
             println!(
                 "Entered {} through door AOT {}: position {:?}, yaw {:.1}°",
                 path.display(),

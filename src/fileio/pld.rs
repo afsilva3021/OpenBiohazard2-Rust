@@ -356,7 +356,7 @@ pub(crate) struct Md1Geometry {
 }
 
 fn parse_md1(section: &[u8], skeleton: &NeutralSkeleton) -> Result<StaticPldModel, String> {
-    let geometry = parse_md1_geometry(section, skeleton.component_offsets.len())?;
+    let geometry = parse_md1_geometry(section, Some(skeleton.component_offsets.len()))?;
     let mut positions = Vec::new();
     for (component, corners) in geometry.components.iter().enumerate() {
         let offset = &skeleton.component_offsets[component];
@@ -377,7 +377,12 @@ fn parse_md1(section: &[u8], skeleton: &NeutralSkeleton) -> Result<StaticPldMode
     })
 }
 
-pub(crate) fn parse_md1_geometry(section: &[u8], bone_count: usize) -> Result<Md1Geometry, String> {
+/// `bone_count` is checked against the component count for skinned models
+/// (PLD); room item models (RDT) have no skeleton and pass `None`.
+pub(crate) fn parse_md1_geometry(
+    section: &[u8],
+    bone_count: Option<usize>,
+) -> Result<Md1Geometry, String> {
     if section.len() < MD1_HEADER_SIZE {
         return Err("MD1 section is shorter than its 12-byte header".to_owned());
     }
@@ -394,9 +399,10 @@ pub(crate) fn parse_md1_geometry(section: &[u8], bone_count: usize) -> Result<Md
             "MD1 has {component_count} components; limit is {MAX_COMPONENTS}"
         ));
     }
-    if component_count != bone_count {
+    if bone_count.is_some_and(|bones| component_count != bones) {
         return Err(format!(
-            "MD1 has {component_count} components but EMR has {bone_count} bones; Go's renderer pairs them by index"
+            "MD1 has {component_count} components but EMR has {} bones; Go's renderer pairs them by index",
+            bone_count.unwrap_or(0)
         ));
     }
     if declared_data_length == 0 || declared_data_length > section.len() {
@@ -978,9 +984,25 @@ pub(crate) fn parse_pld(bytes: &[u8]) -> Result<PldModel, String> {
     parse_neutral_skeleton(emr)?;
     let skeleton = read_skeleton(emr)?;
     let frames = parse_emr_frames(emr_to_end, frame_count, skeleton.relative_positions.len())?;
-    let geometry = parse_md1_geometry(md1, skeleton.relative_positions.len())?;
+    let geometry = parse_md1_geometry(md1, Some(skeleton.relative_positions.len()))?;
     let texture = super::tim::parse_tim(tim).map_err(|error| format!("PLD texture: {error}"))?;
+    let (vertices, components) = textured_vertices(&geometry, &texture)?;
 
+    Ok(PldModel {
+        vertices,
+        components,
+        skeleton,
+        animations,
+        frames,
+        texture,
+    })
+}
+
+/// Go `NewMD1Geometry`: GPU vertices per component with the TIM's UVs.
+pub(crate) fn textured_vertices(
+    geometry: &Md1Geometry,
+    texture: &super::tim::TimImage,
+) -> Result<(Vec<ModelVertex>, Vec<ComponentRange>), String> {
     let width = texture.width() as f32;
     let height = texture.height() as f32;
     // Go buildTextureUV: each texture page selects a palette-wide band.
@@ -1005,15 +1027,7 @@ pub(crate) fn parse_pld(bytes: &[u8]) -> Result<PldModel, String> {
     if vertices.is_empty() {
         return Err("MD1 contains no triangle or quad faces to render".to_owned());
     }
-
-    Ok(PldModel {
-        vertices,
-        components,
-        skeleton,
-        animations,
-        frames,
-        texture,
-    })
+    Ok((vertices, components))
 }
 
 fn parse_directory(bytes: &[u8]) -> Result<[usize; PLD_DIRECTORY_FIELDS], String> {

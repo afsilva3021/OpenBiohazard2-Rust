@@ -364,3 +364,33 @@ Opcodes with an effect: `EVT_END`, `EVT_EXEC`, `IF_START`, `ELSE_START`, `END_IF
 | Real data (local `data/Pl0/Rdt`, temporary probe) | 125 rooms, 1253 cameras: every camera has a readable LIT record. PL00 placed at each camera target: average light 0.634 (Go: 0.279); 7 cameras stay below 0.15 because their ambient is near 0 and no point light reaches the target |
 | Windows runtime (GTX 1660 SUPER, OpenGL 4.6) | ROOM1000 loads, model shader compiles and links with the new attributes and uniforms |
 | Pi Zero 2 W | Not run here |
+
+## Etapa 15 — items and room objects
+
+| Go source | Rust | Behavior |
+| --- | --- | --- |
+| `fileio/rdt.go` (`RDTItemOffsets`, `ItemTextureData`, `ItemModelData`) | `fileio/room_items.rs` | `NumModels` records of (TIM offset, MD1 offset) at RDT offset index 10; MD1 offset 0 = no model; sections read to the end of the file |
+| `geometry/md1geometry.go` `NewMD1Geometry` | `pld::textured_vertices`, `pld::parse_md1_geometry(…, None)` | Same page-band UVs as the player; component-local vertices without skeleton offsets |
+| `render/item.go` `SetItemEntity`, `render/StaticEntity.go` | `ModelScene::upload_objects`, `ModelScene::render` | Object index = model index; 255 skipped; translate × rotateY(`Direction[1]` / 4096 × 360, or `MEMBER_SET` 15); drawn after the camera masks, before the player |
+| `ui/inventorymanager.go` | `inventory.rs` | 11 slots; hand gun ×18 (size 1), knife, lighter in reserved slot 10 |
+| `script/scriptaot.go` `ItemAotSet` (stored since Etapa 13) | `AotManager::item_at`, `Gameplay::pick_up_item` | Item area test with the door probes (centre and 300 units ahead) |
+
+### Intentional differences from Go
+
+- **Pickup exists.** Go stores item AOTs but never picks them up. Rust adds the item to the inventory (stacking an item already carried, else the first empty slot except the reserved one), records its `ItemPickedIndex` and removes the item and the object with its `md1_model_id`. The record persists across rooms with the script flags, so a taken item does not come back. The index is 16 bits and does not fit the script's (array, bit) flags, so it is kept in its own set instead of a CHECK bit array.
+- **Full inventory** leaves the item in the room (logged).
+- **Items before doors.** One action press takes an item in reach; only if there is none does it open a door.
+- **Keys.** Go never checks door keys and the meaning of `KeyId`/`KeyType` is not established in the reference, so doors still open; the log says whether an item with that id is carried.
+- **TIM palette bands.** Go's 4-bit path picks the palette with `x / (width / count)`, which indexes past the last palette when the width is not a multiple of the count (room object TIMs: 128 px, 3 palettes; Go would panic). Rust uses Go's 8-bit formula `x × count / width` for both depths; it is identical for evenly divisible widths, so PLD textures are unchanged.
+- **Missing model index.** Go indexes `ItemModelData` without a bounds check; Rust logs the object and draws nothing.
+- **One GL program per object mesh.** Each object mesh reuses the player's renderer and compiles its own program on first use (a few per room).
+
+### Validation
+
+| Check | Result |
+| --- | --- |
+| `cargo test` | Passed: 78 tests, including the object model table, inventory slots and stacking, item area probes and hiding picked items with their model |
+| Real data (local `data/Pl0/Rdt`, temporary probe) | 125 rooms, 540 model records: 522 decode, 18 have no MD1; after the init script, all 78 placed objects resolve to a decoded model, and 19 of 23 items link to a placed object |
+| Pickup (temporary probe, 120 script frames per room) | 75 rooms have an item: 71 are taken, hidden with their model in 60, and absent after reloading the room; the other 4 have a zero-size area (parked at 0,0 or 30000,30000 until an event) |
+| Windows runtime | ROOM1000, 1010, 1020, 1180, 1190, 11A0, 11B0 load without errors; object meshes placed by the room scripts upload (2 in 1010, 2 in 1020, 1 in 11A0) |
+| Pi Zero 2 W | Not run here |

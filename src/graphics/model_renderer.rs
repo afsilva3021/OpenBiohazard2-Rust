@@ -3,8 +3,9 @@ use std::{ffi::CString, mem};
 use super::texture::Texture;
 use crate::fileio::{
     lit::CameraLight,
-    pld::{ModelVertex, PldModel},
+    pld::{ComponentRange, ModelVertex, PldModel},
     rdt::RdtCamera,
+    tim::TimImage,
 };
 use crate::math::{look_at, multiply, perspective, rotation_y, scale, translation, Mat4};
 
@@ -189,14 +190,30 @@ impl ModelRenderer {
                 "3D model rendering needs a depth buffer of at least 16 bits; context reports {depth_bits}"
             ));
         }
-        let buffer_bytes = model
-            .vertices
+        println!("SDL/OpenGL depth buffer: {depth_bits} bits");
+        Self::from_mesh(
+            &model.vertices,
+            &model.components,
+            &model.texture,
+            "PLD TIM texture",
+        )
+    }
+
+    /// Uploads any textured MD1 mesh (player PLD or room object model). Each
+    /// component is drawn with the bone matrix of the same index, or the
+    /// identity when none is given.
+    pub fn from_mesh(
+        vertices: &[ModelVertex],
+        components: &[ComponentRange],
+        tim: &TimImage,
+        label: &str,
+    ) -> Result<Self, String> {
+        let buffer_bytes = vertices
             .len()
             .checked_mul(mem::size_of::<ModelVertex>())
             .filter(|&size| size <= isize::MAX as usize)
             .ok_or_else(|| "PLD vertex buffer size exceeds OpenGL ES limits".to_owned())?;
-        let components = model
-            .components
+        let components = components
             .iter()
             .map(|range| {
                 Ok((
@@ -208,12 +225,11 @@ impl ModelRenderer {
             })
             .collect::<Result<Vec<_>, String>>()?;
 
-        let tim = &model.texture;
         let texture = Texture::from_rgba(
             tim.width() as u32,
             tim.height() as u32,
             tim.to_rgba(),
-            "PLD TIM texture",
+            label,
         )?;
         // Go samples PLD textures with GL_NEAREST.
         unsafe {
@@ -242,7 +258,7 @@ impl ModelRenderer {
             gl::BufferData(
                 gl::ARRAY_BUFFER,
                 buffer_bytes as gl::types::GLsizeiptr,
-                model.vertices.as_ptr().cast(),
+                vertices.as_ptr().cast(),
                 gl::STATIC_DRAW,
             );
         }
@@ -256,8 +272,6 @@ impl ModelRenderer {
                 "OpenGL ES failed to upload PLD vertex buffer (error 0x{upload_error:04x})"
             ));
         }
-        println!("SDL/OpenGL depth buffer: {depth_bits} bits");
-
         Ok(Self {
             program: bindings.program,
             vertex_buffer,

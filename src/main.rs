@@ -2,6 +2,7 @@ mod animation;
 mod app;
 mod fileio;
 mod graphics;
+mod inventory;
 mod math;
 mod script;
 mod world;

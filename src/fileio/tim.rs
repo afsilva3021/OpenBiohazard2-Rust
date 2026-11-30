@@ -110,11 +110,6 @@ pub fn parse_tim(bytes: &[u8]) -> Result<TimImage, String> {
     if width == 0 || height == 0 || width > MAX_TIM_DIMENSION || height > MAX_TIM_DIMENSION {
         return Err(format!("TIM dimensions {width}×{height} are invalid"));
     }
-    if width % palette_count != 0 {
-        return Err(format!(
-            "TIM width {width} is not divisible by its {palette_count} palettes"
-        ));
-    }
 
     let pixel_count = width * height;
     let data_start = image_header + TIM_IMAGE_HEADER_SIZE;
@@ -130,8 +125,11 @@ pub fn parse_tim(bytes: &[u8]) -> Result<TimImage, String> {
         })?;
 
     // Go selects the palette by horizontal band: the image is split into
-    // `palette_count` equally wide columns, one palette each.
-    let band_width = width / palette_count;
+    // `palette_count` equally wide columns, one palette each. Go's 8-bit path
+    // uses floor(x × count / width); its 4-bit path uses x / (width / count),
+    // which is the same when the width divides evenly but indexes past the
+    // last palette otherwise (room object TIMs: 128 px, 3 palettes). Rust uses
+    // the 8-bit formula for both.
     let mut pixels = vec![0_u16; pixel_count];
     for (index, pixel) in pixels.iter_mut().enumerate() {
         // For 4-bit images Go picks one palette per byte, from the even
@@ -141,7 +139,7 @@ pub fn parse_tim(bytes: &[u8]) -> Result<TimImage, String> {
         } else {
             index % width
         };
-        let palette = &palettes[x / band_width];
+        let palette = &palettes[x * palette_count / width];
         let color_index = if bpp == TIM_BPP_4 {
             let byte = data[index / 2];
             if index % 2 == 0 {

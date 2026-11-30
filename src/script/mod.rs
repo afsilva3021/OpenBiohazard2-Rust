@@ -5,7 +5,7 @@
 
 pub mod aot;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::fileio::scd::*;
 use crate::world::Player;
@@ -143,6 +143,10 @@ pub struct ScriptVm {
     threads: Vec<Thread>,
     bits: HashMap<(u8, u8), i32>,
     variables: HashMap<u8, i32>,
+    /// `ItemPickedIndex` values of items already taken. Their 16-bit range
+    /// does not fit the script's (array, bit) flags, so they are kept apart;
+    /// like the flags they persist across rooms.
+    picked_items: HashSet<u16>,
     frame_seconds: f64,
 }
 
@@ -158,6 +162,7 @@ impl ScriptVm {
             threads: vec![Thread::default(); THREAD_COUNT],
             bits: HashMap::new(),
             variables: HashMap::new(),
+            picked_items: HashSet::new(),
             frame_seconds: 0.0,
         };
         vm.reset_threads();
@@ -214,6 +219,14 @@ impl ScriptVm {
         if let Err(error) = evt_exec(&mut self.threads, None, room, thread, event) {
             eprintln!("Script event {event}: {error}");
         }
+    }
+
+    pub fn item_picked(&self, picked_index: u16) -> bool {
+        self.picked_items.contains(&picked_index)
+    }
+
+    pub fn mark_item_picked(&mut self, picked_index: u16) {
+        self.picked_items.insert(picked_index);
     }
 
     #[cfg(test)]

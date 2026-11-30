@@ -12,6 +12,9 @@ use crate::fileio::scd::{
     AotHeader, AotTrigger, Door, EnemySet, ItemAot, ObjectModel, ScriptSprite,
 };
 
+/// Object index Go skips when placing a model.
+pub const NO_MODEL: u8 = 255;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AotManager {
     pub doors: Vec<Door>,
@@ -98,6 +101,30 @@ impl AotManager {
             .find_map(|&[x, _, z]| self.doors.iter().find(|door| door.contains(x, z)))
     }
 
+    /// First item whose area holds one of the probe points (same probes as
+    /// doors). Go has no item pickup; see `Gameplay::pick_up_item`.
+    pub fn item_at(&self, points: &[[f32; 3]]) -> Option<&ItemAot> {
+        points.iter().find_map(|&[x, _, z]| {
+            self.items
+                .iter()
+                .find(|item| crate::fileio::scd::quad_contains(&item.corners, x, z))
+        })
+    }
+
+    /// Removes items already taken (by `ItemPickedIndex`) and the object
+    /// models they show (`md1_model_id`, 255 = none).
+    pub fn remove_picked_items(&mut self, picked: impl Fn(u16) -> bool) {
+        let hidden: Vec<u8> = self
+            .items
+            .iter()
+            .filter(|item| picked(item.picked_index) && item.md1_model_id != NO_MODEL)
+            .map(|item| item.md1_model_id)
+            .collect();
+        self.items.retain(|item| !picked(item.picked_index));
+        self.objects
+            .retain(|object| !hidden.contains(&object.object_index));
+    }
+
     /// Go `GetAotTriggerNearPlayer`.
     pub fn trigger_at(&self, x: f32, z: f32) -> Option<&AotTrigger> {
         self.triggers.iter().find(|trigger| trigger.contains(x, z))
@@ -160,5 +187,52 @@ mod tests {
         assert!(aot.door_at(&[[0.0; 3], [125.0, 0.0, 230.0]]).is_some());
         assert!(aot.door_at(&[[0.0; 3]]).is_none());
         assert_eq!(aot.trigger_at(5.0, 5.0).map(|t| t.header.aot), Some(1));
+    }
+
+    fn item(aot: u8, picked_index: u16, model: u8) -> ItemAot {
+        ItemAot {
+            header: AotHeader {
+                aot,
+                id: 2,
+                kind: 0,
+                floor: 0,
+                super_: 0,
+            },
+            corners: [[0.0, 0.0], [0.0, 100.0], [100.0, 100.0], [100.0, 0.0]],
+            item_id: 30,
+            amount: 1,
+            picked_index,
+            md1_model_id: model,
+            act: 0,
+        }
+    }
+
+    #[test]
+    fn finds_items_by_probe_and_hides_picked_ones_with_their_model() {
+        let mut manager = AotManager::default();
+        manager.set_item(item(0, 7, 1));
+        manager.set_item(item(1, 8, NO_MODEL));
+        let object = |index| {
+            ObjectModel::decode(&{
+                let mut bytes = vec![0_u8; 38];
+                bytes[1] = index;
+                bytes
+            })
+        };
+        manager.set_object(object(1));
+        manager.set_object(object(2));
+        assert_eq!(
+            manager
+                .item_at(&[[500.0, 0.0, 500.0], [50.0, 0.0, 50.0]])
+                .map(|i| i.header.aot),
+            Some(0)
+        );
+        assert!(manager.item_at(&[[500.0, 0.0, 500.0]]).is_none());
+
+        manager.remove_picked_items(|index| index == 7);
+        assert_eq!(manager.items.len(), 1);
+        assert_eq!(manager.items[0].picked_index, 8);
+        assert_eq!(manager.objects.len(), 1);
+        assert_eq!(manager.objects[0].object_index, 2);
     }
 }
